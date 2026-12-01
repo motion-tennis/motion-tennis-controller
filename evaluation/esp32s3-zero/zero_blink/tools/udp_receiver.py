@@ -7,12 +7,19 @@ encoding, missing, late and duplicate samples, and prints one line per message.
 A status line pinned to the top of the terminal shows receive statistics over
 a sliding time window.
 
+Return path: every controller_input is answered with one feedback_result to
+the datagram's source endpoint (CUE_NONE by default). Keys select the cue of
+the next response: h = hit, m = miss, f = fault, d = repeat the last response
+(duplicate), l = delay the next response by 80 ms (late), q = quit.
+
 Requirements: pip install protobuf grpcio-tools
 Usage:        python udp_receiver.py [--port 41000] [--window 10] [--raw]
+                                     [--no-feedback] [--auto-cue SECONDS]
 """
 
 import argparse
 import collections
+import itertools
 import importlib
 import math
 import os
@@ -24,10 +31,17 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 PROTO = pathlib.Path(__file__).resolve().parent.parent / "proto" / "motion.proto"
 STATUS_REFRESH_S = 0.2
+LATE_DELAY_S = 0.080          # longer than the controller's 50 ms expiry
+FEEDBACK_SENDER_ID = 100      # placeholder node ID of the simulated Pi
+FEEDBACK_CLOCK_ID = 2
+
+# Proposed feedback semantics (docs/controller.md): intensity and duration.
+CUE_PARAMETERS = {"hit": (0.7, 30), "miss": (0.25, 15)}
 
 
 def load_proto_module():
@@ -189,6 +203,124 @@ class Stats:
         return " | ".join(parts)
 
 
+class Keyboard:
+    """Non-blocking single-key input on Windows and Linux/macOS terminals."""
+
+    def __init__(self):
+        self.restore = None
+        self.windows = os.name == "nt"
+        if not self.windows and sys.stdin.isatty():
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            self.restore = lambda: termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    def keys(self):
+        result = []
+        if self.windows:
+            import msvcrt
+            while msvcrt.kbhit():
+                result.append(msvcrt.getwch().lower())
+        elif self.restore is not None:
+            import select
+            while select.select([sys.stdin], [], [], 0)[0]:
+                char = sys.stdin.read(1)
+                if not char:
+                    break
+                result.append(char.lower())
+        return result
+
+    def close(self):
+        if self.restore:
+            self.restore()
+
+
+class FeedbackSender:
+    """Builds feedback_result replies like the Pi would (placeholder identities)."""
+
+    def __init__(self, pb, sock):
+        self.pb = pb
+        self.sock = sock
+        self.session = os.urandom(16)
+        self.game_session = os.urandom(16)
+        self.message_seq = itertools.count(1)
+        self.batch_id = itertools.count(1)
+        self.cue_id = itertools.count(1)
+        self.pending_cue = None   # "hit", "miss" or "fault" for the next reply
+        self.delay_next = False
+        self.last = None          # (bytes, address) of the last reply
+        self.sent = 0
+        self.cues = collections.Counter()
+
+    def reply(self, request, address):
+        """Answers one controller_input envelope; returns a note or None."""
+        pb = self.pb
+        env = pb.Envelope(major=0, minor=3, sender_id=FEEDBACK_SENDER_ID,
+                          sender_session_id=self.session,
+                          message_seq=next(self.message_seq),
+                          sent_time_us=time.monotonic_ns() // 1000,
+                          clock_id=FEEDBACK_CLOCK_ID, run_id=request.run_id)
+        fb = env.feedback_result
+        fb.transaction.CopyFrom(request.controller_input.transaction)
+
+        cue = self.pending_cue
+        self.pending_cue = None
+        if cue == "fault":
+            # Technical failure: never committed, fault LED, motor stays off.
+            fb.outcome = pb.TRACKING_UNAVAILABLE
+            fb.committed = False
+            fb.reason = "test fault"
+            fb.cue.kind = pb.CUE_FAULT
+            fb.cue.cue_id = next(self.cue_id)
+            fb.cue.electrical_eligible = False
+        else:
+            # Committed hit/miss; ordinary samples are a miss without a cue.
+            batch = next(self.batch_id)
+            fb.outcome = pb.HIT if cue == "hit" else pb.MISS
+            fb.committed = True
+            fb.game_session_id = self.game_session
+            fb.writer_epoch = 1
+            fb.batch_id = batch
+            fb.event_index = 0
+            fb.state_version = batch
+            fb.simulation_tick = batch
+            if cue in CUE_PARAMETERS:
+                intensity, duration = CUE_PARAMETERS[cue]
+                fb.cue.kind = pb.CUE_HIT if cue == "hit" else pb.CUE_MISS
+                fb.cue.cue_id = next(self.cue_id)
+                fb.cue.intensity = intensity
+                fb.cue.duration_ms = duration
+                fb.cue.electrical_eligible = True
+
+        data = env.SerializeToString(deterministic=True)
+        self.last = (data, address)
+        self.sent += 1
+        note = None
+        if cue:
+            self.cues[cue] += 1
+            note = f">> {cue.upper()} cue {fb.cue.cue_id} -> sample {fb.transaction.request_seq}"
+        if self.delay_next:
+            self.delay_next = False
+            threading.Timer(LATE_DELAY_S, self.sock.sendto, (data, address)).start()
+            note = (note + ", " if note else ">> ") + f"delayed {LATE_DELAY_S * 1e3:.0f} ms (late)"
+        else:
+            self.sock.sendto(data, address)
+        return note
+
+    def repeat_last(self):
+        if self.last:
+            self.sock.sendto(*self.last)
+            self.sent += 1
+            return ">> repeated last feedback_result (duplicate)"
+        return None
+
+    def summary(self):
+        cues = " ".join(f"{k[0].upper()}{v}" for k, v in sorted(self.cues.items()))
+        return f"fb {self.sent}{' cues ' + cues if cues else ''}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=41000)
@@ -197,6 +329,10 @@ def main():
     parser.add_argument("--raw", action="store_true", help="print the full decoded message")
     parser.add_argument("--no-status-line", action="store_true",
                         help="print statistics as normal lines every 2 s instead")
+    parser.add_argument("--no-feedback", action="store_true",
+                        help="do not answer with feedback_result")
+    parser.add_argument("--auto-cue", type=float, metavar="SECONDS", default=0.0,
+                        help="send a hit/miss cue alternately every SECONDS")
     args = parser.parse_args()
 
     pb = load_proto_module()
@@ -207,7 +343,13 @@ def main():
     # Terminate like Ctrl+C so the terminal scroll region is always restored.
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
     status = StatusLine(not args.no_status_line)
+    keyboard = Keyboard()
+    feedback = None if args.no_feedback else FeedbackSender(pb, sock)
     print(f"Listening on UDP {args.port}, statistics window {args.window:g} s ...", flush=True)
+    if feedback:
+        print("Feedback on. Keys: h=hit m=miss f=fault d=duplicate l=late q=quit", flush=True)
+    next_auto_cue = time.monotonic() + args.auto_cue if args.auto_cue > 0 else None
+    auto_kind = itertools.cycle(["hit", "miss"])
 
     stats = {}  # (sender_id, session) -> Stats
     current = None
@@ -217,8 +359,26 @@ def main():
 
     try:
         while True:
+            for key in keyboard.keys():
+                if key == "q":
+                    raise KeyboardInterrupt
+                if feedback is None:
+                    continue
+                if key in ("h", "m", "f"):
+                    feedback.pending_cue = {"h": "hit", "m": "miss", "f": "fault"}[key]
+                elif key == "l":
+                    feedback.delay_next = True
+                elif key == "d":
+                    note = feedback.repeat_last()
+                    if note:
+                        print(note, flush=True)
+            if feedback and next_auto_cue and time.monotonic() >= next_auto_cue:
+                feedback.pending_cue = next(auto_kind)
+                next_auto_cue += args.auto_cue
+
             try:
-                data, (host, _port) = sock.recvfrom(2048)
+                data, address = sock.recvfrom(2048)
+                host = address[0]
                 arrival = time.monotonic()
             except socket.timeout:
                 data = None
@@ -265,6 +425,10 @@ def main():
                       f"{' | ' + ', '.join(notes) if notes else ''}", flush=True)
                 if args.raw:
                     print(env, flush=True)
+                if feedback:
+                    note = feedback.reply(env, address)
+                    if note:
+                        print(note, flush=True)
 
             now = time.monotonic()
             if now >= next_status:
@@ -276,12 +440,15 @@ def main():
                     text = (f"ctrl {current[0]} [{current[1].hex()[:8]}]"
                             f"{f' ({sessions} sessions)' if sessions > 1 else ''} | "
                             + stats[current].summary(now))
+                if feedback:
+                    text += " | " + feedback.summary()
                 if decode_errors:
                     text += f" | decode errors {decode_errors}"
                 status.show(text)
     except KeyboardInterrupt:
         pass
     finally:
+        keyboard.close()
         status.close()
 
 

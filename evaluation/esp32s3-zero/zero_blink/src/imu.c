@@ -9,13 +9,16 @@
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/logging/log.h>
 
+#include "app_time.h"
 #include "imu.h"
+#include "trace.h"
+#include "wifi.h"
 
 LOG_MODULE_REGISTER(imu, LOG_LEVEL_INF);
 
 // Sampling rate. The specification (spec/reference-profile.json, controller_hz)
 // requires 200 Hz; 10 Hz is used for readable console tests.
-#define IMU_SAMPLE_RATE_HZ 10
+#define IMU_SAMPLE_RATE_HZ 200
 
 // 1: send generated data (no MPU-6050 needed), 0: read the real sensor.
 #define IMU_USE_SIMULATED_DATA 1
@@ -29,21 +32,26 @@ LOG_MODULE_REGISTER(imu, LOG_LEVEL_INF);
 #define IMU_QUEUE_LENGTH 16
 
 #define IMU_THREAD_STACK_SIZE 2048
-#define IMU_THREAD_PRIORITY   5
+// Highest application priority: regular sampling must not wait for the
+// feedback (3, 4), sender (6) or trace export (10) threads.
+#define IMU_THREAD_PRIORITY   2
 
 K_MSGQ_DEFINE(imu_msgq, sizeof(struct imu_sample), IMU_QUEUE_LENGTH, 8);
 K_TIMER_DEFINE(imu_timer, NULL, NULL);
 
 static atomic_t overloaded;
+static atomic_t paused;
+
+void imu_toggle_sampling(void)
+{
+	bool now_paused = !atomic_xor(&paused, 1);
+
+	printk("Sampling %s\n", now_paused ? "PAUSED (press BOOT to resume)" : "RESUMED");
+}
 
 uint32_t imu_overloaded_count(void)
 {
 	return (uint32_t)atomic_get(&overloaded);
-}
-
-static uint64_t now_us(void)
-{
-	return k_ticks_to_us_floor64(k_uptime_ticks());
 }
 
 static bool is_saturated(const struct imu_sample *s)
@@ -72,7 +80,7 @@ static int read_sample(struct imu_sample *s)
 	s->gyro_rad_s[0] = 0.0f;
 	s->gyro_rad_s[1] = 0.0f;
 	s->gyro_rad_s[2] = 2.0f * swing;
-	s->capture_us = now_us();
+	s->capture_us = app_now_us();
 	s->simulated = true;
 	return 0;
 }
@@ -92,7 +100,7 @@ static int read_sample(struct imu_sample *s)
 	struct sensor_value accel[3];
 	struct sensor_value gyro[3];
 
-	s->capture_us = now_us();
+	s->capture_us = app_now_us();
 	int rc = sensor_sample_fetch(imu);
 
 	if (rc != 0) {
@@ -133,6 +141,12 @@ static void imu_thread(void *p1, void *p2, void *p3)
 	if (!imu_init()) {
 		return;
 	}
+
+	// Measurement transactions start only once the controller is connected
+	// (Boot -> Connecting -> Ready in docs/controller.md). Before that there is
+	// no receiver, and the trace ring would fill without being exported.
+	LOG_INF("Waiting for Wi-Fi before sampling");
+	wifi_wait_ready(K_FOREVER);
 	LOG_INF("Sampling at %d Hz", IMU_SAMPLE_RATE_HZ);
 
 	k_timer_start(&imu_timer, K_USEC(USEC_PER_SEC / IMU_SAMPLE_RATE_HZ),
@@ -143,25 +157,41 @@ static void imu_thread(void *p1, void *p2, void *p3)
 		uint32_t expired = k_timer_status_sync(&imu_timer);
 		struct imu_sample s = { 0 };
 
-		s.t0_us = now_us();
-		s.sample_id = ++sample_id;
+		if (atomic_get(&paused)) {
+			continue; // stopped run: boundaries are not generated, not missed
+		}
+
+		// Missed boundaries still get their own transaction (no gaps in
+		// request_seq). They are recorded when detected and dropped at once.
+		for (uint32_t k = 1; k < expired; k++) {
+			uint64_t id = ++sample_id;
+
+			trace_start(id, id);
+			trace_drop(id, TRACE_MISSED_BOUNDARY);
+			missed++;
+		}
 		if (expired > 1) {
-			missed += expired - 1;
 			LOG_WRN("Missed %u sampling boundaries (total %u)", expired - 1, missed);
 		}
+
+		// t0 is the recorded start time of the transaction.
+		s.sample_id = ++sample_id;
+		s.t0_us = trace_start(s.sample_id, s.sample_id);
 
 		int rc = read_sample(&s);
 
 		if (rc != 0) {
 			errors++;
+			trace_drop(s.sample_id, TRACE_SENSOR_READ_FAILED);
 			LOG_WRN("Sample %llu: read failed (%d), errors=%u", s.sample_id, rc, errors);
 			continue;
 		}
 		s.saturated = is_saturated(&s);
 
-		// Never block the sampling thread; a full queue is counted as overload.
+		// Never block the sampling thread; a full queue ends the transaction.
 		if (k_msgq_put(&imu_msgq, &s, K_NO_WAIT) != 0) {
 			atomic_inc(&overloaded);
+			trace_drop(s.sample_id, TRACE_SAMPLE_QUEUE_FULL);
 		}
 	}
 }

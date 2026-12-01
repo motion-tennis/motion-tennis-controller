@@ -1,0 +1,7 @@
+// nanopb bounds for spec/trace.proto (static allocation).
+* type:FT_STATIC
+motion.trace.v1.TraceBatch.source_session_id max_size:16
+motion.trace.v1.TraceBatch.run_id max_size:16
+motion.trace.v1.TraceBatch.session_ids max_count:8 max_size:16
+motion.trace.v1.TraceBatch.events max_count:64
+motion.trace.v1.TraceEvent.members max_count:8

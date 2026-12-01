@@ -2,13 +2,16 @@
 
 #include <errno.h>
 #include <string.h>
+#include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/random/random.h>
 
+#include <pb_decode.h>
 #include <pb_encode.h>
 #include "proto/motion.pb.h"
 
+#include "app_time.h"
 #include "app_config.h"
 #include "motion_codec.h"
 
@@ -16,7 +19,7 @@ LOG_MODULE_REGISTER(motion_codec, LOG_LEVEL_INF);
 
 #define PROTOCOL_MAJOR 0
 #define PROTOCOL_MINOR 3
-#define UUID_SIZE      16
+#define UUID_SIZE      MOTION_UUID_SIZE
 // Every uint64 on the wire is limited to 2^56 - 1 (docs/protocol.md).
 #define WIRE_UINT64_MAX ((1ULL << 56) - 1)
 
@@ -24,23 +27,28 @@ static uint8_t session_id[UUID_SIZE];
 static uint64_t message_seq;
 
 // The Envelope is a large union (all message types); keep it out of thread stacks.
+// Separate instances for the sender and the receiver thread.
 static motion_v03_Envelope envelope;
+static motion_v03_Envelope rx_envelope;
+static uint8_t rx_reencoded[MOTION_MAX_UDP_BYTES];
 
-void motion_codec_init(void)
+static int motion_codec_init(void)
 {
 	// A new session at every boot; IDs and counters are never reused across restarts.
 	sys_rand_get(session_id, sizeof(session_id));
 	message_seq = 0;
-	LOG_HEXDUMP_INF(session_id, sizeof(session_id), "Sender session ID");
+	return 0;
 }
 
-static uint64_t now_us(void)
+SYS_INIT(motion_codec_init, APPLICATION, 0);
+
+const uint8_t *motion_codec_session_id(void)
 {
-	return k_ticks_to_us_floor64(k_uptime_ticks());
+	return session_id;
 }
 
 int motion_encode_controller_input(const struct imu_sample *sample, uint8_t *buf,
-				   size_t buf_size, size_t *out_len)
+				   size_t buf_size, size_t *out_len, uint64_t *out_message_seq)
 {
 	if (sample->sample_id > WIRE_UINT64_MAX || message_seq >= WIRE_UINT64_MAX) {
 		// The session must be replaced before reaching the wire limit.
@@ -100,7 +108,7 @@ int motion_encode_controller_input(const struct imu_sample *sample, uint8_t *buf
 	in->battery_millivolts = 0;
 
 	// Set last so it is as close as possible to the actual send.
-	envelope.sent_time_us = now_us();
+	envelope.sent_time_us = app_now_us();
 
 	pb_ostream_t stream = pb_ostream_from_buffer(buf, MIN(buf_size, MOTION_MAX_UDP_BYTES));
 
@@ -109,5 +117,62 @@ int motion_encode_controller_input(const struct imu_sample *sample, uint8_t *buf
 		return -EMSGSIZE;
 	}
 	*out_len = stream.bytes_written;
+	*out_message_seq = envelope.message_seq;
+	return 0;
+}
+
+int motion_decode_feedback(const uint8_t *buf, size_t len, struct motion_feedback *out)
+{
+	rx_envelope = (motion_v03_Envelope)motion_v03_Envelope_init_zero;
+	pb_istream_t in = pb_istream_from_buffer(buf, len);
+
+	if (!pb_decode(&in, motion_v03_Envelope_fields, &rx_envelope)) {
+		LOG_WRN("Decoding failed: %s", PB_GET_ERROR(&in));
+		return -EBADMSG;
+	}
+
+	// The protocol accepts only canonical bytes: compare with a re-encoding.
+	pb_ostream_t re = pb_ostream_from_buffer(rx_reencoded, sizeof(rx_reencoded));
+
+	out->canonical = pb_encode(&re, motion_v03_Envelope_fields, &rx_envelope) &&
+			 re.bytes_written == len && memcmp(rx_reencoded, buf, len) == 0;
+
+	if (rx_envelope.major != PROTOCOL_MAJOR || rx_envelope.minor != PROTOCOL_MINOR) {
+		LOG_WRN("Version %u.%u rejected", rx_envelope.major, rx_envelope.minor);
+		return -EBADMSG;
+	}
+	if (rx_envelope.which_body != motion_v03_Envelope_feedback_result_tag) {
+		LOG_WRN("Unexpected body %u", rx_envelope.which_body);
+		return -EBADMSG;
+	}
+
+	const motion_v03_FeedbackResult *fb = &rx_envelope.body.feedback_result;
+	const motion_v03_Transaction *tr = &fb->transaction;
+
+	if (!fb->has_transaction || tr->controller_id != APP_CONTROLLER_ID ||
+	    tr->session_id.size != UUID_SIZE ||
+	    memcmp(tr->session_id.bytes, session_id, UUID_SIZE) != 0) {
+		// Wrong controller or an earlier boot session.
+		return -ESRCH;
+	}
+	out->request_seq = tr->request_seq;
+	bool hit_or_miss = fb->outcome == motion_v03_Outcome_HIT ||
+			   fb->outcome == motion_v03_Outcome_MISS;
+
+	// Hit/miss requires a committed result; failures are never committed.
+	if (fb->committed != hit_or_miss) {
+		LOG_WRN("Request %llu: committed=%d does not match outcome %d",
+			tr->request_seq, fb->committed, fb->outcome);
+		return -EINVAL;
+	}
+
+	out->request_seq = tr->request_seq;
+	out->outcome = fb->outcome;
+	out->committed = fb->committed;
+	out->cue_kind = fb->has_cue ? fb->cue.kind : MOTION_CUE_NONE;
+	out->cue_id = fb->has_cue ? fb->cue.cue_id : 0;
+	out->intensity = fb->has_cue ? fb->cue.intensity : 0.0f;
+	out->duration_ms = fb->has_cue ? fb->cue.duration_ms : 0;
+	out->electrical_eligible = fb->has_cue && fb->cue.electrical_eligible;
 	return 0;
 }

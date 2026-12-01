@@ -5,6 +5,7 @@
 #ifndef MOTION_CODEC_H_
 #define MOTION_CODEC_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,12 +13,37 @@
 
 // Maximum UDP payload for controller messages (docs/protocol.md).
 #define MOTION_MAX_UDP_BYTES 1200
+#define MOTION_UUID_SIZE     16
 
-// Creates a fresh 16-byte sender session ID. Call once at boot.
-void motion_codec_init(void);
+// The 16-byte controller session of this boot (created at system start).
+const uint8_t *motion_codec_session_id(void);
 
 // Encodes one sample. Returns 0 and sets *out_len, or a negative errno.
+// On success *message_seq is the Envelope.message_seq used.
 int motion_encode_controller_input(const struct imu_sample *sample, uint8_t *buf,
-				   size_t buf_size, size_t *out_len);
+				   size_t buf_size, size_t *out_len, uint64_t *message_seq);
+
+// Cue kinds and outcomes as numbered in spec/motion.proto.
+enum motion_cue_kind { MOTION_CUE_NONE = 0, MOTION_CUE_HIT = 1, MOTION_CUE_MISS = 2, MOTION_CUE_FAULT = 3 };
+
+// Decoded and validated content of a feedback_result.
+struct motion_feedback {
+	uint64_t request_seq;
+	uint32_t outcome;            // motion.v03.Outcome
+	bool committed;
+	uint32_t cue_kind;           // enum motion_cue_kind
+	uint64_t cue_id;
+	float intensity;             // requested, normalised 0..1
+	uint32_t duration_ms;
+	bool electrical_eligible;
+	bool canonical;              // received bytes equal the canonical re-encoding
+};
+
+// Decodes an Envelope { feedback_result } and checks version, body, controller ID,
+// sender session and the committed/outcome rule. Returns 0; -EBADMSG for
+// undecodable data or a wrong version/body; -ESRCH for another controller or
+// boot session; -EINVAL for an inconsistent message for this session (then
+// out->request_seq is set).
+int motion_decode_feedback(const uint8_t *buf, size_t len, struct motion_feedback *out);
 
 #endif // MOTION_CODEC_H_

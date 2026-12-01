@@ -1,0 +1,147 @@
+syntax = "proto3";
+package motion.trace.v1;
+
+// Proposed live trace transport, trace wire version 1.0 (docs/adr/0013-live-trace-wire-encoding.md).
+// Diagnostic only: this is not a gameplay message and does not change spec/motion.proto.
+// One TraceBatch per UDP datagram to the trace collector (reference port 41030), at most
+// 1200 bytes. The collector normalizes every event into one trace-v1 JSONL record as
+// described in debug-units docs/trace-format.md.
+// Every uint64 is limited to 2^56 - 1, as in spec/motion.proto.
+
+// Event names map one-to-one to trace-v1 `event` strings (lowercase, see comments).
+enum EventType {
+  EVENT_UNSPECIFIED = 0;
+  // Core accounting events with audit semantics.
+  TRANSACTION_START = 1;      // transaction_start
+  APPLICATION_RESPONSE = 2;   // application_response
+  TRANSACTION_TIMEOUT = 3;    // transaction_timeout
+  INPUT_DROPPED = 4;          // input_dropped
+  ELECTRICAL_FEEDBACK = 5;    // electrical_feedback
+  FEEDBACK_SUPPRESSED = 6;    // feedback_suppressed
+  RESPONSE_DISCARDED = 7;     // response_discarded
+  FAULT_OUTPUT = 8;           // fault_output
+  LOG_DROP = 9;               // log_drop; count = records lost since the previous LOG_DROP
+  // Pipeline stage events (trace-format.md, "Pipeline stages and batch correlation").
+  PACKET_SEND = 20;           // packet_send
+  PACKET_RECEIVE = 21;        // packet_receive
+  FRAME_CAPTURE = 22;         // frame_capture
+  INFERENCE_START = 23;       // inference_start
+  INFERENCE_COMPLETE = 24;    // inference_complete
+  POSE_SELECTED = 25;         // pose_selected
+  FUSION_COMPLETE = 26;       // fusion_complete
+  BALL_QUERY_SEND = 27;       // ball_query_send
+  BALL_QUERY_RECEIVE = 28;    // ball_query_receive
+  DECISION_COMPLETE = 29;     // decision_complete
+  STATE_UPDATE_SEND = 30;     // state_update_send
+  STATE_COMMIT_RECEIVE = 31;  // state_commit_receive
+  FEEDBACK_SEND = 32;         // feedback_send
+  TICK_RELEASE = 33;          // tick_release
+  RENDER_SUBMIT = 34;         // render_submit
+  PRESENTATION_OBSERVED = 35; // presentation_observed
+  // Lifecycle events.
+  LINK_UP = 50;               // link_up
+  LINK_DOWN = 51;             // link_down
+  // Independent IMU threshold markers (trace-format.md, "Additional IMU threshold markers").
+  IMU_THRESHOLD_TRIGGER = 60; // imu_threshold_trigger
+  TRIGGER_LINK = 61;          // trigger_link
+}
+
+// details.reason of drop, discard, suppression and fault events (lowercase in JSONL).
+enum Reason {
+  REASON_NONE = 0;
+  // input_dropped
+  SAMPLE_QUEUE_FULL = 1;
+  PENDING_FULL = 2;
+  NO_NETWORK = 3;
+  SEND_FAILED = 4;
+  ENCODE_FAILED = 5;
+  SENSOR_READ_FAILED = 6;
+  MISSED_BOUNDARY = 7;
+  // response_discarded
+  LATE = 20;
+  DUPLICATE = 21;
+  UNKNOWN_TRANSACTION = 22;
+  MALFORMED = 23;
+  WRONG_SESSION = 24;
+  INCONSISTENT = 25;
+  // feedback_suppressed
+  CUE_EXPIRED = 40;
+  CUE_QUEUE_FULL = 41;
+  CUE_REPLACED = 42;
+  CUE_DUPLICATE = 43;
+  // fault_output
+  LOCAL_TIMEOUT = 60;
+  DISCONNECT = 61;
+}
+
+// details.electrical_output / output.
+enum Output { OUTPUT_NONE = 0; LED = 1; MOTOR = 2; }
+
+enum TriggerBoundary { BOUNDARY_UNSPECIFIED = 0; IRQ_EDGE_CAPTURE = 1; ISR_ENTRY = 2; }
+enum LinkStatus { LINK_STATUS_UNSPECIFIED = 0; RESOLVED = 1; UNRESOLVED = 2; }
+enum LinkRule { LINK_RULE_UNSPECIFIED = 0; FIRST_CAPTURE_AT_OR_AFTER_TRIGGER = 1; }
+
+// A controller session: 0 = TraceBatch.source_session_id, k > 0 = TraceBatch.session_ids[k - 1].
+message TransactionRef {
+  uint32 controller_id = 1;
+  uint32 session_ref = 2;
+  uint64 request_seq = 3;
+}
+
+message TriggerRef {
+  uint32 controller_id = 1;
+  uint32 session_ref = 2;
+  uint64 trigger_id = 3;
+}
+
+message TraceEvent {
+  EventType type = 1;
+  sint64 mono_us_delta = 2;            // mono_us = TraceBatch.base_mono_us + delta
+  TransactionRef transaction = 3;      // absent = transaction null
+  uint64 sample_id = 4;
+  uint32 outcome = 5;                  // motion.v03.Outcome value
+  Reason reason = 6;
+  Output output = 7;
+  uint64 cue_id = 8;
+  optional uint32 capture_uncertainty_us = 9; // absent = unknown
+  // Correlation identities (details), 0 = not applicable.
+  uint32 message_type = 10;            // motion.v03.Envelope body field number
+  uint64 message_seq = 11;
+  uint64 batch_id = 12;
+  uint64 query_id = 13;
+  uint32 event_index = 14;
+  uint64 writer_epoch = 15;
+  uint64 state_version = 16;
+  uint64 simulation_tick = 17;
+  uint64 frame_id = 18;
+  uint32 person_id = 19;
+  uint32 game_session_ref = 20;        // index into TraceBatch.session_ids, 1-based
+  uint32 association_version = 21;
+  uint32 calibration_id = 22;
+  uint64 clock_mapping_id = 23;
+  uint32 queue_depth = 24;
+  repeated TransactionRef members = 25; // members of a shared batch-stage event
+  // IMU threshold markers.
+  TriggerRef trigger = 26;
+  uint32 trigger_config_id = 27;
+  TriggerBoundary trigger_boundary = 28;
+  LinkStatus link_status = 29;
+  LinkRule link_rule = 30;
+  uint64 count = 31;                   // LOG_DROP loss delta
+}
+
+message TraceBatch {
+  uint32 major = 1;                    // 1
+  uint32 minor = 2;                    // 0
+  uint32 source_id = 3;                // provisioned node ID (Envelope.sender_id)
+  bytes source_session_id = 4;         // 16 bytes, producer boot/process session
+  uint32 clock_id = 5;                 // clock of every mono_us in this batch
+  bytes run_id = 6;                    // 16 bytes, or empty while no run is assigned
+  uint64 batch_seq = 7;                // 1, 2, ... per source session
+  uint64 first_event_seq = 8;          // event_seq of events[0]; events are contiguous
+  uint64 base_mono_us = 9;
+  uint64 dropped_events_total = 10;    // cumulative ring-buffer loss; cross-check for LOG_DROP events
+  uint64 oldest_retained_event_seq = 11; // earliest event_seq still in the ring at export
+  repeated bytes session_ids = 12;     // dictionary of other 16-byte sessions referenced here
+  repeated TraceEvent events = 13;
+}

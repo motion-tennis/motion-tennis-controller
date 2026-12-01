@@ -20,4 +20,18 @@
 #define APP_RECEIVER_IPV4 "192.168.1.100"
 #define APP_RECEIVER_PORT 41000
 
+// Local UDP port of the controller. controller_input is sent from this port and
+// feedback_result is received on it. Test value: the protocol announces the
+// receive port in Hello.receive_udp_port over the control connection, which is
+// not implemented yet.
+#define APP_LOCAL_UDP_PORT 41001
+
+// Trace collector (debug-units), reference port 41030. By default the same PC
+// that receives controller_input.
+#define APP_TRACE_COLLECTOR_IPV4 APP_RECEIVER_IPV4
+#define APP_TRACE_COLLECTOR_PORT 41030
+
+// Local transaction expiry after t0 (spec/reference-profile.json, controller_expiry).
+#define APP_TRANSACTION_EXPIRY_US 50000
+
 #endif // APP_CONFIG_H_
