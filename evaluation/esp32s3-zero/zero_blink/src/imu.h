@@ -24,4 +24,9 @@ extern struct k_msgq imu_msgq;
 // Number of samples that could not be queued because the queue was full.
 uint32_t imu_overloaded_count(void);
 
+// Pauses or resumes sampling (evaluation stand-in for the run_stop/run_start
+// control commands). While paused no transaction is started, so open
+// transactions can finish before a trace is evaluated.
+void imu_toggle_sampling(void);
+
 #endif // IMU_H_

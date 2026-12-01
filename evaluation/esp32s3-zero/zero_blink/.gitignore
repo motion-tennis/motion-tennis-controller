@@ -1,2 +1,4 @@
 /build/
 src/wifi_credentials.h
+tools/traces/
+__pycache__/

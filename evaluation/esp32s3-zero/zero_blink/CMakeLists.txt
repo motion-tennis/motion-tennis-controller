@@ -17,16 +17,21 @@ endif()
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(zero_blink LANGUAGES C)
 
-# Protobuf contract (copied from documentation/spec/motion.proto and
-# documentation/scripts/contract/motion.options), encoded with nanopb.
+# Protobuf contracts, encoded with nanopb. Copies of the documentation repository:
+#   proto/motion.proto, motion.options <- spec/motion.proto, scripts/contract/motion.options
+#   proto/trace.proto, trace.options   <- spec/trace.proto, spec/trace.options
 list(APPEND CMAKE_MODULE_PATH ${ZEPHYR_BASE}/modules/nanopb)
 include(nanopb)
-zephyr_nanopb_sources(app proto/motion.proto)
+zephyr_nanopb_sources(app proto/motion.proto proto/trace.proto)
 
 target_sources(app PRIVATE
   src/main.c
+  src/led.c
   src/imu.c
   src/motion_codec.c
+  src/pending.c
   src/udp_sender.c
+  src/feedback.c
+  src/trace.c
   src/wifi.c
 )

@@ -11,6 +11,7 @@
 #include <zephyr/net/net_event.h>
 #include <zephyr/net/wifi_mgmt.h>
 
+#include "trace.h"
 #include "wifi.h"
 #include "wifi_credentials.h"
 
@@ -92,6 +93,7 @@ static void wifi_event_handler(struct net_mgmt_event_callback *cb, uint64_t even
 	case NET_EVENT_WIFI_DISCONNECT_RESULT:
 		LOG_WRN("Disconnected (%d), reconnecting", status->status);
 		k_event_clear(&wifi_events, EVT_READY);
+		trace_transaction(TRACE_LINK_DOWN, 0);
 		k_work_reschedule(&connect_work, WIFI_RECONNECT_DELAY);
 		break;
 	default:
@@ -114,6 +116,7 @@ static void ipv4_event_handler(struct net_mgmt_event_callback *cb, uint64_t even
 			LOG_INF("IPv4 address: %s", addr);
 		}
 		k_event_post(&wifi_events, EVT_READY);
+		trace_transaction(TRACE_LINK_UP, 0);
 	} else if (event == NET_EVENT_IPV4_ADDR_DEL) {
 		k_event_clear(&wifi_events, EVT_READY);
 	}
