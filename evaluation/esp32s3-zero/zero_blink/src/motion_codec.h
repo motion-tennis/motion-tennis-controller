@@ -36,7 +36,6 @@ struct motion_feedback {
 	float intensity;             // requested, normalised 0..1
 	uint32_t duration_ms;
 	bool electrical_eligible;
-	bool canonical;              // received bytes equal the canonical re-encoding
 };
 
 // Decodes an Envelope { feedback_result } and checks version, body, controller ID,
@@ -45,5 +44,10 @@ struct motion_feedback {
 // boot session; -EINVAL for an inconsistent message for this session (then
 // out->request_seq is set).
 int motion_decode_feedback(const uint8_t *buf, size_t len, struct motion_feedback *out);
+
+// True if buf equals the canonical re-encoding of the envelope decoded last by
+// motion_decode_feedback(). Called after the cue was handed to the output, so
+// the check does not delay actuation (it only counts, it never rejects).
+bool motion_feedback_is_canonical(const uint8_t *buf, size_t len);
 
 #endif // MOTION_CODEC_H_

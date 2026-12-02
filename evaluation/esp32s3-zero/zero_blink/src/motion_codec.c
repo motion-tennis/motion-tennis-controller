@@ -121,6 +121,16 @@ int motion_encode_controller_input(const struct imu_sample *sample, uint8_t *buf
 	return 0;
 }
 
+bool motion_feedback_is_canonical(const uint8_t *buf, size_t len)
+{
+	// The protocol accepts only canonical bytes: compare with a re-encoding of
+	// the last decoded envelope.
+	pb_ostream_t re = pb_ostream_from_buffer(rx_reencoded, sizeof(rx_reencoded));
+
+	return pb_encode(&re, motion_v03_Envelope_fields, &rx_envelope) &&
+	       re.bytes_written == len && memcmp(rx_reencoded, buf, len) == 0;
+}
+
 int motion_decode_feedback(const uint8_t *buf, size_t len, struct motion_feedback *out)
 {
 	rx_envelope = (motion_v03_Envelope)motion_v03_Envelope_init_zero;
@@ -130,12 +140,6 @@ int motion_decode_feedback(const uint8_t *buf, size_t len, struct motion_feedbac
 		LOG_WRN("Decoding failed: %s", PB_GET_ERROR(&in));
 		return -EBADMSG;
 	}
-
-	// The protocol accepts only canonical bytes: compare with a re-encoding.
-	pb_ostream_t re = pb_ostream_from_buffer(rx_reencoded, sizeof(rx_reencoded));
-
-	out->canonical = pb_encode(&re, motion_v03_Envelope_fields, &rx_envelope) &&
-			 re.bytes_written == len && memcmp(rx_reencoded, buf, len) == 0;
 
 	if (rx_envelope.major != PROTOCOL_MAJOR || rx_envelope.minor != PROTOCOL_MINOR) {
 		LOG_WRN("Version %u.%u rejected", rx_envelope.major, rx_envelope.minor);

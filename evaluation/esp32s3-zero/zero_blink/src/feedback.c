@@ -58,6 +58,9 @@ static struct feedback_stats stats;
 static K_MUTEX_DEFINE(stats_lock);
 
 static uint8_t rx_buf[MOTION_MAX_UDP_BYTES];
+// Set by handle_datagram() when the datagram decoded; the canonical check then
+// runs after the response was handled and its cue handed to the output thread.
+static bool last_decoded;
 
 static void trace_discard(uint64_t request_seq, enum trace_reason reason, uint64_t mono_us)
 {
@@ -182,9 +185,7 @@ static void handle_datagram(size_t len, uint64_t tr_candidate_us)
 		}
 		return;
 	}
-	if (!fb.canonical) {
-		STAT_INC(not_canonical);
-	}
+	last_decoded = true; // canonical check follows after the output hand-over
 
 	// Decide the expiry on the time that will be recorded as tr. The trace keeps
 	// times non-decreasing and may raise an earlier receipt time; deciding on
@@ -226,8 +227,19 @@ static void handle_datagram(size_t len, uint64_t tr_candidate_us)
 		.value = eligible ? fb.cue_id : 0,
 		.mono_us = tr_candidate_us, // receipt time; raised if needed to keep order
 	};
-	// The response is valid: the (recorded) receipt time becomes tr.
-	uint64_t tr_us = trace_record(&resp);
+	// The response is valid: the recorded receipt time becomes tr. Time stamp
+	// and expiry check happen together under the trace lock (M4 run 5: two
+	// responses were raised to t0 + 50.010 ms after a separate check).
+	uint64_t tr_us = 0;
+
+	if (!trace_record_response(&resp, t0_us, APP_TRANSACTION_EXPIRY_US, &tr_us)) {
+		pending_retire_late(fb.request_seq);
+		STAT_INC(late);
+		trace_discard(fb.request_seq, TRACE_LATE, tr_us);
+		LOG_WRN("Request %llu: response at expiry (%llu us), no output", fb.request_seq,
+			tr_us - t0_us);
+		return;
+	}
 
 	k_mutex_lock(&stats_lock, K_FOREVER);
 	stats.matched++;
@@ -258,6 +270,7 @@ static void handle_datagram(size_t len, uint64_t tr_candidate_us)
 		.duration_ms = MIN(fb.duration_ms, 50U), // maximum pulse 50 ms
 	};
 
+	tp_pulse(TP_MATCH); // P5b: decoded, matched, recorded; cue handed to the output thread
 	enqueue_cue(&c);
 }
 
@@ -287,7 +300,11 @@ static void rx_thread(void *p1, void *p2, void *p3)
 			k_sleep(K_MSEC(100));
 			continue;
 		}
+		last_decoded = false;
 		handle_datagram((size_t)len, tr_candidate_us);
+		if (last_decoded && !motion_feedback_is_canonical(rx_buf, (size_t)len)) {
+			STAT_INC(not_canonical);
+		}
 	}
 }
 
@@ -326,6 +343,7 @@ static void output_thread(void *p1, void *p2, void *p3)
 			continue;
 		}
 
+		tp_pulse(TP_OUT); // P6b: output thread starts the output
 		uint8_t level = (uint8_t)(c.intensity * LED_MAX_LEVEL);
 
 		// Evaluation output: the colour stays until the next cue.

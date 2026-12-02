@@ -30,6 +30,10 @@ bool pending_add(uint64_t request_seq, uint64_t t0_us, uint64_t now_us);
 // Completes a transaction. On PENDING_MATCHED and PENDING_LATE, *t0_us is set.
 enum pending_result pending_take(uint64_t request_seq, uint64_t now_us, uint64_t *t0_us);
 
+// Turns a transaction that pending_take() just matched into a local timeout,
+// because its response turned out to be recorded at or after the expiry.
+void pending_retire_late(uint64_t request_seq);
+
 // Retires transactions older than the expiry (each one traced as a timeout).
 void pending_expire(uint64_t now_us);
 

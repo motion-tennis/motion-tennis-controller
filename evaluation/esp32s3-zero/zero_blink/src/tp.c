@@ -13,7 +13,7 @@ LOG_MODULE_REGISTER(tp, LOG_LEVEL_INF);
 
 // All test points are on GPIO bank 0 of the ESP32-S3 (GPIO0-31).
 static const struct device *const gpio0 = DEVICE_DT_GET(DT_NODELABEL(gpio0));
-static const gpio_pin_t tp_pins[TP_COUNT] = { 7, 8, 9, 10 };
+static const gpio_pin_t tp_pins[TP_COUNT] = { 7, 8, 9, 10, 11, 12 };
 static bool ready;
 
 int tp_init(void)
@@ -31,7 +31,7 @@ int tp_init(void)
 		}
 	}
 	ready = true;
-	LOG_INF("Test points: GPIO7 encode, GPIO8 sendto, GPIO9 tr, GPIO10 t1");
+	LOG_INF("Test points: GPIO7 encode, GPIO8 sendto, GPIO9 tr, GPIO10 t1, GPIO11 match, GPIO12 out");
 	return 0;
 }
 

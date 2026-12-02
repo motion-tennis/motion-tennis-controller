@@ -7,6 +7,12 @@
 //   TP_SEND    GPIO8   high while zsock_sendto() runs (hand-over to the network stack)
 //   TP_TR      GPIO9   short pulse when a complete feedback datagram is received (candidate tr)
 //   TP_T1      GPIO10  short pulse right after the cue output was written (trace t1)
+//   TP_MATCH   GPIO11  short pulse when a cue response is decoded, matched, recorded
+//                      and handed to the output thread
+//   TP_OUT     GPIO12  short pulse when the output thread starts the cue output
+//
+// GPIO9 -> GPIO11 -> GPIO12 -> GPIO10 splits "validate and activate" into
+// decode/match/record, hand-over to the output thread and the LED write.
 //
 // Disable with APP_TEST_POINTS 0 in app_config.h.
 
@@ -16,7 +22,7 @@
 #include <stdbool.h>
 #include "app_config.h"
 
-enum tp_id { TP_ENCODE = 0, TP_SEND = 1, TP_TR = 2, TP_T1 = 3, TP_COUNT };
+enum tp_id { TP_ENCODE = 0, TP_SEND = 1, TP_TR = 2, TP_T1 = 3, TP_MATCH = 4, TP_OUT = 5, TP_COUNT };
 
 #if APP_TEST_POINTS
 int tp_init(void);

@@ -92,6 +92,42 @@ static uint64_t stamp_locked(uint64_t mono_us)
 	return mono_us;
 }
 
+static void report_drops_locked(size_t reserve);
+
+bool trace_record_response(struct trace_record *rec, uint64_t t0_us, uint64_t expiry_us,
+			   uint64_t *tr_us)
+{
+	k_spinlock_key_t key = k_spin_lock(&lock);
+	uint64_t now = app_now_us();
+	uint64_t t = rec->mono_us;
+
+	// Same rule as stamp_locked(), but without committing the time yet.
+	if (t == 0 || t > now) {
+		t = now;
+	}
+	if (t < last_mono_us) {
+		t = last_mono_us;
+	}
+	*tr_us = t;
+	if (t - t0_us >= expiry_us) {
+		k_spin_unlock(&lock, key);
+		return false;
+	}
+
+	responses++;
+	report_drops_locked(1);
+	rec->mono_us = stamp_locked(t);
+	*tr_us = rec->mono_us;
+	if (ring_count < TRACE_RING_CAPACITY) {
+		ring_push_locked(rec);
+	} else {
+		dropped_total++;
+		dropped_unreported++;
+	}
+	k_spin_unlock(&lock, key);
+	return true;
+}
+
 uint64_t trace_order_time(uint64_t mono_us)
 {
 	k_spinlock_key_t key = k_spin_lock(&lock);

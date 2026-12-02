@@ -103,6 +103,23 @@ enum pending_result pending_take(uint64_t request_seq, uint64_t now_us, uint64_t
 	return result;
 }
 
+void pending_retire_late(uint64_t request_seq)
+{
+	k_mutex_lock(&lock, K_FOREVER);
+	for (size_t i = 0; i < HISTORY_SIZE; i++) {
+		struct entry *e = &completed.e[i];
+
+		if (e->used && e->request_seq == request_seq) {
+			history_add(&expired, e);
+			e->used = false;
+			stats.timeouts++;
+			trace_transaction(TRACE_TRANSACTION_TIMEOUT, request_seq);
+			break;
+		}
+	}
+	k_mutex_unlock(&lock);
+}
+
 void pending_expire(uint64_t now_us)
 {
 	k_mutex_lock(&lock, K_FOREVER);

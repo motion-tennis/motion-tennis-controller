@@ -91,8 +91,8 @@ The protocol answers **every** `controller_input` with exactly one `motion.v03.E
 | Step | Behaviour |
 | --- | --- |
 | Receive | One UDP socket bound to `APP_LOCAL_UDP_PORT` (41001) sends `controller_input` and receives `feedback_result`, so a receiver can reply to the datagram's source endpoint. The candidate `tr` is taken when the datagram is complete |
-| Validate | Version 0.3, body `feedback_result`, own controller ID and boot session, `committed = true` exactly for `HIT`/`MISS`. Non-canonical encodings are counted |
-| Match | The transaction must be open in the pending table (16 entries). At or after `t0` + 50 ms it is retired as a local timeout; the decision uses the receipt time as it will be recorded in the trace (`trace_order_time()`); later responses are counted as `late`, repeated ones as `dup`, and neither actuates |
+| Validate | Version 0.3, body `feedback_result`, own controller ID and boot session, `committed = true` exactly for `HIT`/`MISS`. Non-canonical encodings are counted; this re-encoding check runs only after the response was handled and its cue handed to the output thread, so it does not delay actuation |
+| Match | The transaction must be open in the pending table (16 entries). At or after `t0` + 50 ms it is retired as a local timeout. The response time stamp and the expiry check are done together under the trace lock (`trace_record_response()`); a response that would be recorded at or after the expiry becomes a local timeout plus a `late` discard; later responses are counted as `late`, repeated ones as `dup`, and neither actuates |
 | Cue queue | Two entries; a hit cue replaces a queued miss when full; a repeated cue ID never actuates twice; a cue that cannot start before its transaction expires is suppressed. Every suppression is logged |
 | Output | **Evaluation:** the LED colour changes and stays until the next cue. Brightness follows the requested intensity; the duration (capped at 50 ms) is printed but not used for the LED |
 
@@ -141,6 +141,8 @@ With `APP_TEST_POINTS 1` (`src/app_config.h`) four GPIOs mark the node's stage b
 | 8 | high while `zsock_sendto()` runs | hand-over to the network stack (transmit stage) |
 | 9 | short pulse at candidate `tr` (complete datagram) | start of validate and activate |
 | 10 | short pulse after the cue output was written (`t1`) | end of validate and activate (budget 1.50 ms); for the motor compare with the actual drive signal |
+| 11 | short pulse when a cue response is decoded, matched, recorded and handed to the output thread | splits validate and activate |
+| 12 | short pulse when the output thread starts the cue output | splits validate and activate |
 
 `packet_send` in the trace now carries the time just **before** `zsock_sendto()` (start of the
 hand-over), so `packet_send - transaction_start` is the read and encode stage; the `sendto()`

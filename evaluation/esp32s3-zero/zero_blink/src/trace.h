@@ -8,6 +8,7 @@
 #ifndef TRACE_H_
 #define TRACE_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // Event types and reasons: numeric values of motion.trace.v1.EventType / Reason.
@@ -94,6 +95,13 @@ uint64_t trace_record(struct trace_record *rec);
 // (raised to the last recorded time), without recording anything. Used to take
 // decisions such as the transaction expiry on the same time that is recorded.
 uint64_t trace_order_time(uint64_t mono_us);
+
+// Records an application_response only if its recorded time is before
+// t0_us + expiry_us. The time is fixed and checked under the ring lock, so no
+// other record can raise it past the expiry afterwards. Returns false (nothing
+// recorded) if the response is at or after the expiry; *tr_us is the time.
+bool trace_record_response(struct trace_record *rec, uint64_t t0_us, uint64_t expiry_us,
+			   uint64_t *tr_us);
 
 // Convenience wrappers; all record the current time.
 void trace_transaction(enum trace_type type, uint64_t request_seq);
