@@ -45,7 +45,7 @@ static const struct entry *history_find(const struct history *h, uint64_t reques
 static void expire_locked(uint64_t now_us)
 {
 	for (size_t i = 0; i < PENDING_CAPACITY; i++) {
-		if (table[i].used && now_us - table[i].t0_us > APP_TRANSACTION_EXPIRY_US) {
+		if (table[i].used && now_us - table[i].t0_us >= APP_TRANSACTION_EXPIRY_US) {
 			history_add(&expired, &table[i]);
 			table[i].used = false;
 			stats.timeouts++;

@@ -90,6 +90,11 @@ struct trace_stats {
 // Returns the recorded time.
 uint64_t trace_record(struct trace_record *rec);
 
+// Returns the time a record with this mono_us would get if it were recorded now
+// (raised to the last recorded time), without recording anything. Used to take
+// decisions such as the transaction expiry on the same time that is recorded.
+uint64_t trace_order_time(uint64_t mono_us);
+
 // Convenience wrappers; all record the current time.
 void trace_transaction(enum trace_type type, uint64_t request_seq);
 // Returns the recorded start time, used as the transaction's t0.

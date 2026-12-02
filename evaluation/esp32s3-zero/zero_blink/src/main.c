@@ -12,6 +12,7 @@
 #include "imu.h"
 #include "led.h"
 #include "wifi.h"
+#include "tp.h"
 
 // Dim white at boot: firmware running, no feedback cue received yet.
 #define BOOT_LED_LEVEL 0x08
@@ -57,6 +58,7 @@ int main(void)
 		led_set(BOOT_LED_LEVEL, BOOT_LED_LEVEL, BOOT_LED_LEVEL);
 	}
 	button_init();
+	tp_init();
 	wifi_start();
 	return 0;
 }

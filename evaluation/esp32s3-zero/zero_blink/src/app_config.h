@@ -34,4 +34,7 @@
 // Local transaction expiry after t0 (spec/reference-profile.json, controller_expiry).
 #define APP_TRANSACTION_EXPIRY_US 50000
 
+// GPIO timing test points for the logic analyzer (src/tp.h): 1 on, 0 off.
+#define APP_TEST_POINTS 1
+
 #endif // APP_CONFIG_H_

@@ -18,6 +18,7 @@
 #include "led.h"
 #include "motion_codec.h"
 #include "pending.h"
+#include "tp.h"
 #include "trace.h"
 #include "udp_link.h"
 
@@ -185,6 +186,12 @@ static void handle_datagram(size_t len, uint64_t tr_candidate_us)
 		STAT_INC(not_canonical);
 	}
 
+	// Decide the expiry on the time that will be recorded as tr. The trace keeps
+	// times non-decreasing and may raise an earlier receipt time; deciding on
+	// the raw candidate let a response recorded at t0 + 50.005 ms complete
+	// (auditor error, M4 run 1). At or after t0 + 50 ms the response is late.
+	tr_candidate_us = trace_order_time(tr_candidate_us);
+
 	switch (pending_take(fb.request_seq, tr_candidate_us, &t0_us)) {
 	case PENDING_MATCHED:
 		break;
@@ -273,6 +280,8 @@ static void rx_thread(void *p1, void *p2, void *p3)
 		// Candidate receipt time as soon as the complete datagram is available.
 		uint64_t tr_candidate_us = app_now_us();
 
+		tp_pulse(TP_TR);
+
 		if (len < 0) {
 			LOG_ERR("recvfrom failed (%d)", errno);
 			k_sleep(K_MSEC(100));
@@ -308,7 +317,7 @@ static void output_thread(void *p1, void *p2, void *p3)
 		uint64_t start_us = app_now_us();
 
 		// A cue that cannot start before its transaction expires is suppressed.
-		if (start_us - c.t0_us > APP_TRANSACTION_EXPIRY_US) {
+		if (start_us - c.t0_us >= APP_TRANSACTION_EXPIRY_US) {
 			STAT_INC(cues_suppressed);
 			if (c.kind != MOTION_CUE_FAULT) {
 				trace_suppressed(&c, TRACE_CUE_EXPIRED);
@@ -335,6 +344,8 @@ static void output_thread(void *p1, void *p2, void *p3)
 		// t1: the LED update has been written. For the motor, t1 must be the
 		// measured drive onset, not the command (docs/controller.md).
 		uint64_t t1_us = app_now_us();
+
+		tp_pulse(TP_T1);
 
 		if (c.kind != MOTION_CUE_FAULT) {
 			struct trace_record act = {

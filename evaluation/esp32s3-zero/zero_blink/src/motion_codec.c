@@ -27,7 +27,7 @@ static uint8_t session_id[UUID_SIZE];
 static uint64_t message_seq;
 
 // The Envelope is a large union (all message types); keep it out of thread stacks.
-// Separate instances for the sender and the receiver thread.
+// Separate instances for the encoding (IMU) and the receiver thread.
 static motion_v03_Envelope envelope;
 static motion_v03_Envelope rx_envelope;
 static uint8_t rx_reencoded[MOTION_MAX_UDP_BYTES];

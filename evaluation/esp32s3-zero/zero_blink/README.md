@@ -17,15 +17,15 @@ verified on the device.
 | --- | --- | --- |
 | Status / feedback LED | `src/main.c`, `src/led.c` | The onboard WS2812 RGB LED (GPIO21) is dim white after boot and then shows the last received cue (see [Return path](#return-path-feedback_result)) |
 | IMU acquisition | `src/imu.c` | A thread with the highest application priority reads one sample per sampling boundary from an MPU-6050 over I²C, or generates test data; sampling starts once Wi-Fi is connected |
-| Protobuf encoding | `src/motion_codec.c` | Every sample becomes one `motion.v03.Envelope { controller_input }` (`proto/motion.proto`), encoded with nanopb, 133 bytes |
-| UDP sending | `src/udp_sender.c` | A second thread registers each sample as a pending transaction and sends it once from local port 41001 to the receiver (UDP port 41000) |
+| Protobuf encoding | `src/imu.c`, `src/motion_codec.c` | The IMU thread encodes every sample right after reading it into one `motion.v03.Envelope { controller_input }` (`proto/motion.proto`), nanopb, 133 bytes, and queues the finished datagram, so the M3 stage "read and encode" does not wait for the sender thread |
+| UDP sending | `src/udp_sender.c` | A second thread takes the encoded datagrams, registers each as a pending transaction and sends it once from local port 41001 to the receiver (UDP port 41000) |
 | Return path | `src/feedback.c`, `src/pending.c` | Receives `feedback_result` on port 41001, matches it to the pending transaction (16 entries, 50 ms expiry) and shows eligible cues on the LED |
 | Transaction accounting and trace export | `src/trace.c` | Records every transaction's start and exactly one terminal outcome plus send, cue, discard and link events in a 1,024-record ring; a low-priority thread exports them as `motion.trace.v1.TraceBatch` to UDP 41030 |
 | Pause / resume | `src/main.c` | The **BOOT** button pauses and resumes sampling, so a trace can end without open transactions |
 | Wi-Fi station | `src/wifi.c` | WPA2-PSK, IPv4 via DHCP, power save disabled, automatic reconnect after 5 s |
 
 ```text
-k_timer ──> IMU thread ──> queue (16) ──> sender thread ──> nanopb ──> UDP 41001 → :41000 ──> receiver
+k_timer ──> IMU thread + nanopb ──> queue (16) ──> sender thread ────────> UDP 41001 → :41000 ──> receiver
             (MPU-6050 or simulated)            │             Envelope{controller_input}          │
                                                └─> pending table (16, 50 ms expiry)              │
                                                          ▲                                       │
@@ -55,6 +55,7 @@ CUE HIT id=1 req=12 intensity=0.70 duration=30 ms | tr-t0=4.3 ms t1-t0=4.6 ms
 | `tx start resp timeout drop open` | transaction balance: every started transaction ends as exactly one response, local timeout or input drop; `open` are still pending (start = resp + timeout + drop + open) |
 | `disc late dup unk inv` | discarded responses: after the expiry / repeated / without a matching transaction / invalid (undecodable, wrong session or controller, inconsistent `committed`) |
 | `trace ring lost batches` | records waiting in the trace ring / records lost because the ring was full / trace datagrams sent |
+| `read+encode max over` | M3 stage "read and encode" measured in the IMU thread (`t0` to end of encoding): maximum in µs and number of samples above the 0.50 ms budget / all samples since boot |
 | `CUE …` line | a cue was shown: kind, cue ID, transaction, requested intensity and duration, `tr - t0` and `t1 - t0` |
 
 ### Message content
@@ -91,7 +92,7 @@ The protocol answers **every** `controller_input` with exactly one `motion.v03.E
 | --- | --- |
 | Receive | One UDP socket bound to `APP_LOCAL_UDP_PORT` (41001) sends `controller_input` and receives `feedback_result`, so a receiver can reply to the datagram's source endpoint. The candidate `tr` is taken when the datagram is complete |
 | Validate | Version 0.3, body `feedback_result`, own controller ID and boot session, `committed = true` exactly for `HIT`/`MISS`. Non-canonical encodings are counted |
-| Match | The transaction must be open in the pending table (16 entries). After `t0` + 50 ms it is retired as a local timeout; later responses are counted as `late`, repeated ones as `dup`, and neither actuates |
+| Match | The transaction must be open in the pending table (16 entries). At or after `t0` + 50 ms it is retired as a local timeout; the decision uses the receipt time as it will be recorded in the trace (`trace_order_time()`); later responses are counted as `late`, repeated ones as `dup`, and neither actuates |
 | Cue queue | Two entries; a hit cue replaces a queued miss when full; a repeated cue ID never actuates twice; a cue that cannot start before its transaction expires is suppressed. Every suppression is logged |
 | Output | **Evaluation:** the LED colour changes and stays until the next cue. Brightness follows the requested intensity; the duration (capped at 50 ms) is printed but not used for the LED |
 
@@ -128,6 +129,22 @@ Zephyr uptime would only resolve 100 µs.
 Thread priorities (lower number = more important): IMU 2, cue output 3, feedback receiver 4,
 sender 6, trace export 10. Sampling has the highest priority so that responses and cues do not delay
 the sampling boundaries.
+
+### Timing test points (logic analyzer)
+
+With `APP_TEST_POINTS 1` (`src/app_config.h`) four GPIOs mark the node's stage boundaries
+(`src/tp.c`). They only toggle pins and do not change sampling, sending or feedback.
+
+| GPIO | Signal | Measures |
+| --- | --- | --- |
+| 7 | high at `t0`, low after encoding | read and encode stage (budget 0.50 ms) |
+| 8 | high while `zsock_sendto()` runs | hand-over to the network stack (transmit stage) |
+| 9 | short pulse at candidate `tr` (complete datagram) | start of validate and activate |
+| 10 | short pulse after the cue output was written (`t1`) | end of validate and activate (budget 1.50 ms); for the motor compare with the actual drive signal |
+
+`packet_send` in the trace now carries the time just **before** `zsock_sendto()` (start of the
+hand-over), so `packet_send - transaction_start` is the read and encode stage; the `sendto()`
+duration is only visible on GPIO8. Connect the analyzer ground to the board GND.
 
 Recording never blocks: records go into a 1,024-entry ring (32 bytes each); if it is full the
 record is lost, counted and later reported as a `log_drop` event in the controller's own sequence.

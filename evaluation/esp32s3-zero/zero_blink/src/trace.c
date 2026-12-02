@@ -92,6 +92,15 @@ static uint64_t stamp_locked(uint64_t mono_us)
 	return mono_us;
 }
 
+uint64_t trace_order_time(uint64_t mono_us)
+{
+	k_spinlock_key_t key = k_spin_lock(&lock);
+	uint64_t t = (mono_us < last_mono_us) ? last_mono_us : mono_us;
+
+	k_spin_unlock(&lock, key);
+	return t;
+}
+
 // Reports ring loss in the producer's own sequence once there is room again.
 // Keeps one slot free so the triggering record is not lost as well.
 static void report_drops_locked(size_t reserve)

@@ -15,6 +15,7 @@
 #include "imu.h"
 #include "motion_codec.h"
 #include "pending.h"
+#include "tp.h"
 #include "trace.h"
 #include "udp_link.h"
 #include "wifi.h"
@@ -27,7 +28,6 @@ LOG_MODULE_REGISTER(udp_sender, LOG_LEVEL_INF);
 #define SENDER_THREAD_STACK_SIZE 4096
 #define SENDER_THREAD_PRIORITY   6
 
-static uint8_t tx_buf[MOTION_MAX_UDP_BYTES];
 static int link_sock = -ENOTCONN;
 static K_SEM_DEFINE(link_ready, 0, 1);
 
@@ -78,7 +78,7 @@ static void sender_thread(void *p1, void *p2, void *p3)
 	ARG_UNUSED(p3);
 
 	struct sockaddr_in dst;
-	struct imu_sample s;
+	static struct imu_packet pkt; // static: keeps the 256-byte buffer off the stack
 	int sock;
 
 	sock = open_socket(&dst);
@@ -90,37 +90,48 @@ static void sender_thread(void *p1, void *p2, void *p3)
 	LOG_INF("Sending controller_input to %s:%d", APP_RECEIVER_IPV4, APP_RECEIVER_PORT);
 
 	while (true) {
-		k_msgq_get(&imu_msgq, &s, K_FOREVER);
+		k_msgq_get(&imu_msgq, &pkt, K_FOREVER);
 
-		size_t len = 0;
-		uint64_t message_seq = 0;
-		int rc = motion_encode_controller_input(&s, tx_buf, sizeof(tx_buf), &len,
-							&message_seq);
+		const struct imu_sample s = pkt.sample;
+		size_t len = pkt.len;
+		uint64_t message_seq = pkt.message_seq;
 
-		// Every transaction ends here as input_dropped, or stays open as pending.
-		if (rc != 0) {
-			trace_drop(s.sample_id, TRACE_ENCODE_FAILED);
-			LOG_ERR("Sample %llu: encode failed (%d)", s.sample_id, rc);
-			continue;
-		}
+		uint64_t send_start_us = 0;
+		ssize_t sent = 0;
+
+		// Encoded by the IMU thread. Every transaction ends here as
+		// input_dropped, or stays open as pending.
 
 		if (!wifi_is_ready()) {
 			// Encoded but no network: not buffered for later.
 			trace_drop(s.sample_id, TRACE_NO_NETWORK);
-		} else if (!pending_add(s.sample_id, s.t0_us, app_now_us())) {
+			continue;
+		}
+		if (!pending_add(s.sample_id, s.t0_us, app_now_us())) {
 			// Pending table full: the attempt is rejected as overloaded.
 			trace_drop(s.sample_id, TRACE_PENDING_FULL);
-		} else if (zsock_sendto(sock, tx_buf, len, ZSOCK_MSG_DONTWAIT,
-					(struct sockaddr *)&dst, sizeof(dst)) < 0) {
+			continue;
+		}
+
+		// Hand-over to the network stack starts here: end of the M3 stage
+		// "read and encode". The sendto() duration belongs to the transmit
+		// stage and is visible on test point GPIO8.
+		send_start_us = app_now_us();
+		tp_set(TP_SEND, true);
+		sent = zsock_sendto(sock, pkt.buf, len, ZSOCK_MSG_DONTWAIT,
+				    (struct sockaddr *)&dst, sizeof(dst));
+		tp_set(TP_SEND, false);
+
+		if (sent < 0) {
 			pending_remove(s.sample_id);
 			trace_drop(s.sample_id, TRACE_SEND_FAILED);
 			LOG_WRN("Sample %llu: sendto failed (%d)", s.sample_id, errno);
 		} else {
-			// Handed to the network stack.
 			struct trace_record send = {
 				.type = TRACE_PACKET_SEND,
 				.request_seq = s.sample_id,
 				.value = message_seq,
+				.mono_us = send_start_us, // raised if needed to keep order
 			};
 
 			trace_record(&send);
@@ -129,13 +140,16 @@ static void sender_thread(void *p1, void *p2, void *p3)
 		if ((s.sample_id % SENDER_PRINT_DIVIDER) == 0) {
 			struct feedback_stats fb;
 			struct trace_stats tr;
+			struct imu_stage_stats re;
 
+			imu_get_stage_stats(&re);
 			feedback_get_stats(&fb);
 			trace_get_stats(&tr);
 			// tx: transaction balance (start = resp + timeout + drop + open).
 			printk("#%llu %s %u B | a %6.2f %6.2f %6.2f | g %5.2f %5.2f %5.2f%s | "
 			       "rtt=%.1f ms | tx start=%llu resp=%llu timeout=%llu drop=%llu open=%llu | "
-			       "disc late=%u dup=%u unk=%u inv=%u | trace ring=%u lost=%llu batches=%llu\n",
+			       "disc late=%u dup=%u unk=%u inv=%u | trace ring=%u lost=%llu batches=%llu | "
+			       "read+encode max=%u us over=%u/%u\n",
 			       s.sample_id, s.simulated ? "SIM" : "IMU", (unsigned int)len,
 			       (double)s.accel_m_s2[0], (double)s.accel_m_s2[1],
 			       (double)s.accel_m_s2[2], (double)s.gyro_rad_s[0],
@@ -143,7 +157,8 @@ static void sender_thread(void *p1, void *p2, void *p3)
 			       s.saturated ? " SAT" : "", (double)fb.last_rtt_us / 1000.0,
 			       tr.started, tr.responses, tr.timeouts, tr.dropped_inputs,
 			       tr.started - tr.responses - tr.timeouts - tr.dropped_inputs, fb.late,
-			       fb.duplicate, fb.unknown, fb.invalid, tr.used, tr.dropped, tr.batches);
+			       fb.duplicate, fb.unknown, fb.invalid, tr.used, tr.dropped, tr.batches,
+			       re.max_us, re.over_budget, re.count);
 		}
 
 	}
