@@ -10,11 +10,11 @@
 #include <zephyr/logging/log.h>
 
 #include "app_time.h"
+#include "control.h"
 #include "motion_codec.h"
 #include "imu.h"
 #include "tp.h"
 #include "trace.h"
-#include "wifi.h"
 
 LOG_MODULE_REGISTER(imu, LOG_LEVEL_INF);
 
@@ -57,14 +57,6 @@ void imu_get_stage_stats(struct imu_stage_stats *out)
 K_TIMER_DEFINE(imu_timer, NULL, NULL);
 
 static atomic_t overloaded;
-static atomic_t paused;
-
-void imu_toggle_sampling(void)
-{
-	bool now_paused = !atomic_xor(&paused, 1);
-
-	printk("Sampling %s\n", now_paused ? "PAUSED (press BOOT to resume)" : "RESUMED");
-}
 
 uint32_t imu_overloaded_count(void)
 {
@@ -159,12 +151,10 @@ static void imu_thread(void *p1, void *p2, void *p3)
 		return;
 	}
 
-	// Measurement transactions start only once the controller is connected
-	// (Boot -> Connecting -> Ready in docs/controller.md). Before that there is
-	// no receiver, and the trace ring would fill without being exported.
-	LOG_INF("Waiting for Wi-Fi before sampling");
-	wifi_wait_ready(K_FOREVER);
-	LOG_INF("Sampling at %d Hz", IMU_SAMPLE_RATE_HZ);
+	// Measurement transactions start only during a run (run_start in Ready,
+	// docs/controller.md). The timer runs from boot; boundaries outside a run
+	// start no transaction and are not missed boundaries.
+	LOG_INF("Sampling clock %d Hz, transactions only during a run", IMU_SAMPLE_RATE_HZ);
 
 	k_timer_start(&imu_timer, K_USEC(USEC_PER_SEC / IMU_SAMPLE_RATE_HZ),
 		      K_USEC(USEC_PER_SEC / IMU_SAMPLE_RATE_HZ));
@@ -174,9 +164,13 @@ static void imu_thread(void *p1, void *p2, void *p3)
 		uint32_t expired = k_timer_status_sync(&imu_timer);
 		struct imu_sample s = { 0 };
 
-		if (atomic_get(&paused)) {
-			continue; // stopped run: boundaries are not generated, not missed
+		struct control_binding binding;
+
+		if (!control_sample_context(&binding, s.run_id)) {
+			continue; // no active run: boundaries are not generated, not missed
 		}
+		s.association_version = binding.association_version;
+		s.calibration_id = binding.calibration_id;
 
 		// Missed boundaries still get their own transaction (no gaps in
 		// request_seq). They are recorded when detected and dropped at once.

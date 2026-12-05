@@ -1,2 +1,7 @@
 # Shell scripts must keep LF line endings, also in Windows checkouts.
 *.sh text eol=lf
+# Contract files are hashed byte for byte (Hello.schema_sha256/profile_sha256):
+# keep LF line endings in every checkout, or the hashes change.
+*.proto text eol=lf
+*.options text eol=lf
+zero_blink/proto/*.json text eol=lf

@@ -46,6 +46,7 @@ enum trace_reason {
 	TRACE_CUE_QUEUE_FULL = 41,
 	TRACE_CUE_REPLACED = 42,
 	TRACE_CUE_DUPLICATE = 43,
+	TRACE_DISCONNECT = 61, // control link lost (trace.proto DISCONNECT)
 };
 
 enum trace_output { TRACE_OUTPUT_NONE = 0, TRACE_OUTPUT_LED = 1, TRACE_OUTPUT_MOTOR = 2 };

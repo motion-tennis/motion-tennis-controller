@@ -20,11 +20,22 @@
 #define APP_RECEIVER_IPV4 "192.168.1.100"
 #define APP_RECEIVER_PORT 41000
 
-// Local UDP port of the controller. controller_input is sent from this port and
-// feedback_result is received on it. Test value: the protocol announces the
-// receive port in Hello.receive_udp_port over the control connection, which is
-// not implemented yet.
-#define APP_LOCAL_UDP_PORT 41001
+// Physics control connection on the Pi (spec/reference-profile.json, control_tcp_pi).
+// The controller connects to the same host as APP_RECEIVER_IPV4.
+#define APP_CONTROL_PORT 41040
+
+// Connection health (reference profile timing_us): heartbeat interval and expiry
+// without any received control frame.
+#define APP_HEARTBEAT_INTERVAL_MS  250
+#define APP_CONNECTION_EXPIRY_MS   1000
+// A started control frame must be complete within this time (docs/protocol.md).
+#define APP_CONTROL_ASSEMBLY_MS    1000
+// Wait before a new connection attempt after a failure or link loss.
+#define APP_CONTROL_RETRY_MS       1000
+
+// The local UDP port for controller_input/feedback_result is chosen by the network
+// stack at boot and announced in Hello.receive_udp_port. The schema and profile
+// hashes for Hello are computed from proto/ by CMakeLists.txt.
 
 // Trace collector (debug-units), reference port 41030. By default the same PC
 // that receives controller_input.

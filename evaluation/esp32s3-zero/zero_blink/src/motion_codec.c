@@ -25,6 +25,7 @@ LOG_MODULE_REGISTER(motion_codec, LOG_LEVEL_INF);
 
 static uint8_t session_id[UUID_SIZE];
 static uint64_t message_seq;
+static struct k_spinlock seq_lock;
 
 // The Envelope is a large union (all message types); keep it out of thread stacks.
 // Separate instances for the encoding (IMU) and the receiver thread.
@@ -47,10 +48,26 @@ const uint8_t *motion_codec_session_id(void)
 	return session_id;
 }
 
+int motion_codec_next_message_seq(uint64_t *seq)
+{
+	int rc = 0;
+	k_spinlock_key_t key = k_spin_lock(&seq_lock);
+
+	if (message_seq >= WIRE_UINT64_MAX) {
+		rc = -EOVERFLOW;
+	} else {
+		*seq = ++message_seq;
+	}
+	k_spin_unlock(&seq_lock, key);
+	return rc;
+}
+
 int motion_encode_controller_input(const struct imu_sample *sample, uint8_t *buf,
 				   size_t buf_size, size_t *out_len, uint64_t *out_message_seq)
 {
-	if (sample->sample_id > WIRE_UINT64_MAX || message_seq >= WIRE_UINT64_MAX) {
+	uint64_t seq;
+
+	if (sample->sample_id > WIRE_UINT64_MAX || motion_codec_next_message_seq(&seq) != 0) {
 		// The session must be replaced before reaching the wire limit.
 		return -EOVERFLOW;
 	}
@@ -62,11 +79,11 @@ int motion_encode_controller_input(const struct imu_sample *sample, uint8_t *buf
 	envelope.sender_id = APP_CONTROLLER_ID;
 	envelope.sender_session_id.size = UUID_SIZE;
 	memcpy(envelope.sender_session_id.bytes, session_id, UUID_SIZE);
-	envelope.message_seq = ++message_seq;
+	envelope.message_seq = seq;
 	envelope.clock_id = APP_CLOCK_ID;
-	// run_id is assigned by the control plane for a measurement run; not available
-	// yet, so a 16-byte all-zero placeholder is sent.
+	// run_id of the active run, assigned by the control plane with run_start.
 	envelope.run_id.size = UUID_SIZE;
+	memcpy(envelope.run_id.bytes, sample->run_id, UUID_SIZE);
 
 	envelope.which_body = motion_v03_Envelope_controller_input_tag;
 	motion_v03_ControllerInput *in = &envelope.body.controller_input;
@@ -91,9 +108,9 @@ int motion_encode_controller_input(const struct imu_sample *sample, uint8_t *buf
 
 	// The MPU-6050 has no sensor timestamp; 0 (field absent).
 	in->original_sensor_ticks = 0;
-	// Association and calibration are not implemented yet (0 = not set).
-	in->association_version = 0;
-	in->calibration_id = 0;
+	// Binding installed over the control connection when this sample started.
+	in->association_version = sample->association_version;
+	in->calibration_id = sample->calibration_id;
 
 	in->has_specific_force_m_s2 = true;
 	in->specific_force_m_s2.x = sample->accel_m_s2[0];
@@ -171,8 +188,18 @@ int motion_decode_feedback(const uint8_t *buf, size_t len, struct motion_feedbac
 	}
 
 	out->request_seq = tr->request_seq;
+	out->sender_id = rx_envelope.sender_id;
+	out->sender_session_size = (uint8_t)MIN(rx_envelope.sender_session_id.size, UUID_SIZE);
+	memcpy(out->sender_session_id, rx_envelope.sender_session_id.bytes, out->sender_session_size);
 	out->outcome = fb->outcome;
 	out->committed = fb->committed;
+	out->game_session_size = (uint8_t)MIN(fb->game_session_id.size, UUID_SIZE);
+	memcpy(out->game_session_id, fb->game_session_id.bytes, out->game_session_size);
+	out->writer_epoch = fb->writer_epoch;
+	out->batch_id = fb->batch_id;
+	out->event_index = fb->event_index;
+	out->state_version = fb->state_version;
+	out->simulation_tick = fb->simulation_tick;
 	out->cue_kind = fb->has_cue ? fb->cue.kind : MOTION_CUE_NONE;
 	out->cue_id = fb->has_cue ? fb->cue.cue_id : 0;
 	out->intensity = fb->has_cue ? fb->cue.intensity : 0.0f;

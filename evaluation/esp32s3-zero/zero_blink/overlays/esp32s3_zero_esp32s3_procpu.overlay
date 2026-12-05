@@ -60,3 +60,8 @@
 &wifi {
 	status = "okay";
 };
+
+/* Internal temperature sensor: CPU temperature in the control heartbeat. */
+&coretemp {
+	status = "okay";
+};

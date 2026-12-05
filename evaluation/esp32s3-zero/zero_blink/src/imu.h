@@ -16,6 +16,11 @@ struct imu_sample {
 	float gyro_rad_s[3];    // Angular velocity
 	bool saturated;         // Any axis at or near the configured full scale
 	bool simulated;         // Generated data instead of the MPU-6050
+	// Control-plane context captured at the sampling boundary; the pending entry
+	// keeps the same binding so a later re-pairing makes it ineligible.
+	uint32_t association_version;
+	uint32_t calibration_id;
+	uint8_t run_id[16];
 };
 
 // Upper bound of one encoded controller_input (currently 133 bytes).
@@ -46,9 +51,7 @@ void imu_get_stage_stats(struct imu_stage_stats *stats);
 // Number of samples that could not be queued because the queue was full.
 uint32_t imu_overloaded_count(void);
 
-// Pauses or resumes sampling (evaluation stand-in for the run_stop/run_start
-// control commands). While paused no transaction is started, so open
-// transactions can finish before a trace is evaluated.
-void imu_toggle_sampling(void);
+// Sampling transactions start only while a run is active (control.c,
+// run_start/run_stop); without a run no transaction is started.
 
 #endif // IMU_H_

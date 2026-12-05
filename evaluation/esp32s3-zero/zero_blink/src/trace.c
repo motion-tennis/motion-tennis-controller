@@ -303,6 +303,11 @@ static size_t encode_batch(size_t n, uint64_t first_seq, uint64_t dropped, size_
 	motion_trace_v1_TraceEvent ev;
 	size_t used = 0;
 
+	// run_id stays empty: trace-v1 numbers event_seq from 0 per (run, source,
+	// session), but this ring numbers per boot session, so a run_id that appears
+	// mid-session would break the sequence and the collector rejects batches of a
+	// run it did not start. The collector assigns the run until the run manifest
+	// (TODO E20) defines run-scoped trace export.
 	bool ok = put_varint(&s, F_MAJOR, TRACE_WIRE_MAJOR) &&
 		  put_varint(&s, F_SOURCE_ID, APP_CONTROLLER_ID) &&
 		  put_bytes(&s, F_SOURCE_SESSION_ID, motion_codec_session_id(), MOTION_UUID_SIZE) &&
