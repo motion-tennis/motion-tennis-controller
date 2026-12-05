@@ -57,10 +57,13 @@ void imu_get_stage_stats(struct imu_stage_stats *out)
 K_TIMER_DEFINE(imu_timer, NULL, NULL);
 
 static atomic_t overloaded;
+static atomic_t paused;
 
-uint32_t imu_overloaded_count(void)
+void imu_toggle_sampling(void)
 {
-	return (uint32_t)atomic_get(&overloaded);
+	bool now_paused = !atomic_xor(&paused, 1);
+
+	printk("Sampling %s\n", now_paused ? "PAUSED (press BOOT to resume)" : "RESUMED");
 }
 
 static bool is_saturated(const struct imu_sample *s)

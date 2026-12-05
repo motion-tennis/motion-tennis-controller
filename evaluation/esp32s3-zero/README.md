@@ -28,6 +28,7 @@
 | Wi-Fi, UDP delivery, return path, LED cues, trace export | Running on one module with simulated IMU data, 10 Hz and 200 Hz; see [device measurements](#device-measurements-2026-12-01) |
 | Real MPU-6050 | **Not verified on the device** |
 | Control plane (TODO E13–E17) | Running on one module against `zero_blink/tools/control_stub.py`; see [control-plane device run](#control-plane-device-run-2026-12-05) |
+>>>>>
 
 ## Device measurements (2026-12-01)
 
