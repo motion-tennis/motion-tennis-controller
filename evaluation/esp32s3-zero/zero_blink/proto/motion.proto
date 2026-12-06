@@ -32,6 +32,7 @@ message Envelope {
     ClockExchange clock_exchange = 43;
     ControlCommand control_command = 44;
     MatchSetup match_setup = 45;
+    Heartbeat heartbeat = 46;
   }
 }
 
@@ -398,4 +399,34 @@ message ControlCommand {
   bool response = 7;
   bool accepted = 8;
   string reason = 9;
+}
+
+// Connection health on the control stream, sent by both peers at the profile's
+// connection_heartbeat interval. Any received control frame refreshes liveness;
+// connection_expiry without one closes the connection. Health values are
+// diagnostic and never extend a measurement deadline. A *_valid flag of false
+// means "not measured", so zero stays a real reading (0 mV is never "unknown").
+enum NodeState {
+  NODE_UNSPECIFIED = 0;
+  NODE_CONNECTING = 1;
+  NODE_PAIRING = 2;
+  NODE_READY = 3;
+  NODE_SUSPENDED = 4;
+  NODE_FAULT = 5;
+}
+message Heartbeat {
+  uint64 heartbeat_seq = 1;
+  NodeState state = 2;
+  uint32 association_version = 3;
+  bool battery_valid = 4;
+  uint32 battery_millivolts = 5;
+  uint32 battery_soc_percent = 6;
+  bool temperature_valid = 7;
+  sint32 cpu_temperature_centi_c = 8;
+  bool wifi_valid = 9;
+  sint32 wifi_rssi_dbm = 10;
+  uint32 control_frames_dropped = 11;
+  // heartbeat_seq starts at 1 per sender session and increments by one; a gap
+  // shows skipped heartbeats. control_frames_dropped counts control frames the
+  // sender skipped instead of queueing, since its session started.
 }

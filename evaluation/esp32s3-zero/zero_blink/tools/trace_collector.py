@@ -290,7 +290,7 @@ def main():
         "collector": {"wire_version": f"{WIRE_MAJOR}.{WIRE_MINOR}", "port": args.port},
     }
     print(f"Collecting trace batches on UDP {args.port} into {out}")
-    print("Stop: press BOOT on the controller (pause sampling), wait 1 s, then Ctrl+C.", flush=True)
+    print("Stop: after run_stop from the control stub, wait 1 s, then Ctrl+C.", flush=True)
 
     last_status, last_events = time.monotonic(), 0
     with out.open("w", encoding="utf-8", newline="\n") as f:

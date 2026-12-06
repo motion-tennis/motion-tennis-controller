@@ -1,6 +1,6 @@
 # Controller repository orientation
 
-[Repository home](../README.md) · [Local workflow](workflow.md) · [Contributor instructions](../AGENTS.md) · [Canonical project status](https://github.com/motion-tennis/documentation/blob/main/docs/project-status.md)
+[Repository home](../README.md) · [Local workflow](workflow.md) · [ESP32 work list](esp32-implementation-todo.md) · [Contributor instructions](../AGENTS.md) · [Canonical project status](https://github.com/motion-tennis/documentation/blob/main/docs/project-status.md)
 
 ## Purpose and present evidence
 
@@ -28,6 +28,7 @@ The Pi remains the sole calculator and clock-map authority. Windows tracking run
 
 1. Read [project status](https://github.com/motion-tennis/documentation/blob/main/docs/project-status.md), [shared stages](https://github.com/motion-tennis/documentation/blob/main/docs/project-stages.md), and the [contribution workflow/task template](https://github.com/motion-tennis/documentation/blob/main/docs/contribution-workflow.md); record the stage, scope and acceptance evidence.
 2. Read [local workflow](workflow.md) and the relevant parts of the [README](../README.md), not every future feature as an implementation checklist.
+   For ESP32 controller work, pick an open item from the [ESP32 work list](esp32-implementation-todo.md): it is the team's shared list of open items with references, acceptance criteria and a log of completed items, maintained only in this repository. Mark the item as taken before starting and record the result in its log when done.
 3. Review the central [controller design](https://github.com/motion-tennis/documentation/blob/main/docs/controller.md), [protocol](https://github.com/motion-tennis/documentation/blob/main/docs/protocol.md), [reference profile](https://github.com/motion-tennis/documentation/blob/main/spec/reference-profile.json), and the exact hardware/marker/timing contracts touched by the slice.
 4. Check current files and Git status. Record cross-repository dependencies and use the central handoff format so the next human or AI contributor can continue without guessing.
 

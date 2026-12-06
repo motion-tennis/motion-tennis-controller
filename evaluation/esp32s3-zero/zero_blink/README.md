@@ -15,21 +15,23 @@ verified on the device.
 
 | Function | Source | Details |
 | --- | --- | --- |
-| Status / feedback LED | `src/main.c`, `src/led.c` | The onboard WS2812 RGB LED (GPIO21) is dim white after boot and then shows the last received cue (see [Return path](#return-path-feedback_result)) |
-| IMU acquisition | `src/imu.c` | A thread with the highest application priority reads one sample per sampling boundary from an MPU-6050 over I²C, or generates test data; sampling starts once Wi-Fi is connected |
-| Protobuf encoding | `src/motion_codec.c` | Every sample becomes one `motion.v03.Envelope { controller_input }` (`proto/motion.proto`), encoded with nanopb, 133 bytes |
-| UDP sending | `src/udp_sender.c` | A second thread registers each sample as a pending transaction and sends it once from local port 41001 to the receiver (UDP port 41000) |
-| Return path | `src/feedback.c`, `src/pending.c` | Receives `feedback_result` on port 41001, matches it to the pending transaction (16 entries, 50 ms expiry) and shows eligible cues on the LED |
+| Status / feedback LED | `src/main.c`, `src/control.c`, `src/led.c` | The onboard WS2812 RGB LED (GPIO21) is dim white after boot, then shows the node state (see [Control plane](#control-plane-tcp-41040)) and the last received cue (see [Return path](#return-path-feedback_result)) |
+| IMU acquisition | `src/imu.c` | A thread with the highest application priority reads one sample per sampling boundary from an MPU-6050 over I²C, or generates test data; transactions start only during a run (`run_start` … `run_stop`) |
+| Protobuf encoding | `src/imu.c`, `src/motion_codec.c` | The IMU thread encodes every sample right after reading it into one `motion.v03.Envelope { controller_input }` (`proto/motion.proto`), nanopb, 133 bytes, and queues the finished datagram, so the M3 stage "read and encode" does not wait for the sender thread |
+| UDP sending | `src/udp_sender.c` | A second thread takes the encoded datagrams, registers each as a pending transaction with its association/calibration and sends it once from a local port chosen at boot (announced in `hello`) to the receiver (UDP port 41000) |
+| Return path | `src/feedback.c`, `src/pending.c` | Receives `feedback_result` on that port, validates it against the control association, matches it to the pending transaction (16 entries, 50 ms expiry) and shows eligible cues on the LED |
 | Transaction accounting and trace export | `src/trace.c` | Records every transaction's start and exactly one terminal outcome plus send, cue, discard and link events in a 1,024-record ring; a low-priority thread exports them as `motion.trace.v1.TraceBatch` to UDP 41030 |
-| Pause / resume | `src/main.c` | The **BOOT** button pauses and resumes sampling, so a trace can end without open transactions |
+| Control plane | `src/control.c`, `src/control_codec.c`, `src/health.c` | TCP connection to the Pi physics control port 41040: `hello`/`hello_result`, Pi-initiated clock exchange, association installation, `pause`/`resume`/`run_start`/`run_stop`, heartbeat every 250 ms with node state, CPU temperature and Wi-Fi RSSI, link expiry after 1 s |
 | Wi-Fi station | `src/wifi.c` | WPA2-PSK, IPv4 via DHCP, power save disabled, automatic reconnect after 5 s |
 
 ```text
-k_timer ──> IMU thread ──> queue (16) ──> sender thread ──> nanopb ──> UDP 41001 → :41000 ──> receiver
+k_timer ──> IMU thread + nanopb ──> queue (16) ──> sender thread ────────> UDP :port → :41000 ──> receiver
             (MPU-6050 or simulated)            │             Envelope{controller_input}          │
                                                └─> pending table (16, 50 ms expiry)              │
                                                          ▲                                       │
-LED <── output thread <── cue queue (2) <── feedback RX thread <── UDP :41001 <── feedback_result ┘
+LED <── output thread <── cue queue (2) <── feedback RX thread <── UDP :port <── feedback_result ┘
+
+control thread <══ TCP 41040 (hello, clock exchange, association, commands, heartbeat) ══> Pi physics
 
 all threads ──> trace ring (1,024) ──> export thread (every 10 ms) ──> TraceBatch ──> UDP :41030 ──> trace_collector.py
 ```
@@ -40,7 +42,7 @@ The console (USB, `/dev/ttyACM0`) shows Wi-Fi status and one line per sample:
 <inf> wifi: Connecting to "my-network"...
 <inf> wifi: Connected, waiting for DHCP
 <inf> wifi: IPv4 address: 192.168.1.57
-#12 SIM 133 B | a   2.94   0.00   9.81 | g  1.18  0.00  0.00 | rtt=4.2 ms | tx start=12 resp=11 timeout=0 drop=0 open=1 | disc late=0 dup=0 unk=0 inv=0 | trace ring=3 lost=0 batches=40
+#12 SIM 133 B | a   2.94   0.00   9.81 | g  1.18  0.00  0.00 | rtt=4.2 ms | tx start=12 resp=11 timeout=0 drop=0 open=1 | disc late=0 dup=0 unk=0 inv=0 rej=0 ret=0 | trace ring=3 lost=0 batches=40
 CUE HIT id=1 req=12 intensity=0.70 duration=30 ms | tr-t0=4.3 ms t1-t0=4.6 ms
 ```
 
@@ -53,14 +55,17 @@ CUE HIT id=1 req=12 intensity=0.70 duration=30 ms | tr-t0=4.3 ms t1-t0=4.6 ms
 | `SAT` | shown if any axis is at ≥ 98 % of the full scale |
 | `rtt` | `tr - t0` of the last matched `feedback_result` |
 | `tx start resp timeout drop open` | transaction balance: every started transaction ends as exactly one response, local timeout or input drop; `open` are still pending (start = resp + timeout + drop + open) |
-| `disc late dup unk inv` | discarded responses: after the expiry / repeated / without a matching transaction / invalid (undecodable, wrong session or controller, inconsistent `committed`) |
+| `disc late dup unk inv rej ret` | discarded responses: after the expiry / repeated / without a matching transaction / invalid (undecodable, wrong session or controller, inconsistent `committed`) / rejected by the association checks (sender endpoint or session, game session, writer epoch, event identity, node not Ready) / sent under a retired association |
 | `trace ring lost batches` | records waiting in the trace ring / records lost because the ring was full / trace datagrams sent |
+| `read+encode max over` | M3 stage "read and encode" measured in the IMU thread (`t0` to end of encoding): maximum in µs and number of samples above the 0.50 ms budget / all samples since boot |
 | `CUE …` line | a cue was shown: kind, cue ID, transaction, requested intensity and duration, `tr - t0` and `t1 - t0` |
 
 ### Message content
 
 `proto/motion.proto` and `proto/motion.options` are copies of `documentation/spec/motion.proto` and
-`documentation/scripts/contract/motion.options` (contract `motion.v03`, proposed);
+`documentation/scripts/contract/motion.options` (contract `motion.v03`, proposed, with the
+`Heartbeat` message of ADR 0015); `proto/reference-profile.json` is a copy of
+`documentation/spec/reference-profile.json`, used only for `Hello.profile_sha256`;
 `proto/trace.proto` and `proto/trace.options` are copies of `documentation/spec/trace.proto` and
 `spec/trace.options` (trace wire version 1.0, proposed). nanopb generates the C code during the
 build. Keep the copies identical to the documentation repository.
@@ -73,13 +78,14 @@ build. Keep the copies identical to the documentation repository.
 | `message_seq` | 1, 2, 3, … per session |
 | `sent_time_us` | local monotonic time at encoding |
 | `clock_id`, `capture.clock_id` | `APP_CLOCK_ID` |
-| `run_id` | 16 zero bytes (placeholder) |
+| `run_id` | from the `run_start` command (envelope `run_id`); 16 zero bytes before the first run |
 | `transaction.request_seq`, `sample_id` | sample counter from 1 |
 | `t0_us` | sampling boundary (timer wake-up), local monotonic µs |
 | `capture` | read time, `DRIVER_FRAME`, uncertainty 5000 µs, `timing_valid = true` |
 | `specific_force_m_s2`, `angular_velocity_rad_s` | sensor values in SI units |
 | `sensor_saturated` | any axis ≥ 98 % of the full scale |
-| `original_sensor_ticks`, `association_version`, `calibration_id`, `battery_millivolts` | 0 (not available yet) |
+| `association_version`, `calibration_id` | installed association at the sampling boundary (nonzero; no sample is sent without one) |
+| `original_sensor_ticks`, `battery_millivolts` | 0 (not available yet) |
 
 ## Return path (`feedback_result`)
 
@@ -89,9 +95,10 @@ The protocol answers **every** `controller_input` with exactly one `motion.v03.E
 
 | Step | Behaviour |
 | --- | --- |
-| Receive | One UDP socket bound to `APP_LOCAL_UDP_PORT` (41001) sends `controller_input` and receives `feedback_result`, so a receiver can reply to the datagram's source endpoint. The candidate `tr` is taken when the datagram is complete |
-| Validate | Version 0.3, body `feedback_result`, own controller ID and boot session, `committed = true` exactly for `HIT`/`MISS`. Non-canonical encodings are counted |
-| Match | The transaction must be open in the pending table (16 entries). After `t0` + 50 ms it is retired as a local timeout; later responses are counted as `late`, repeated ones as `dup`, and neither actuates |
+| Receive | One UDP socket, bound to a port chosen by the network stack and announced as `Hello.receive_udp_port`, sends `controller_input` and receives `feedback_result`, so a receiver can reply to the datagram's source endpoint. The candidate `tr` is taken when the datagram is complete |
+| Validate | Version 0.3, body `feedback_result`, own controller ID and boot session, `committed = true` exactly for `HIT`/`MISS`. Non-canonical encodings are counted; this re-encoding check runs only after the response was handled and its cue handed to the output thread, so it does not delay actuation |
+| Association (E17) | Source IP = control peer and source port = 41000; envelope `sender_id`/`sender_session_id` = physics session from `hello_result`; `game_session_id` and `writer_epoch` = `hello_result`; committed results need `event_index` 0..7 and a durable event key `(game, epoch, batch, event_index)` not applied before (last 16); failed outcomes must not carry `batch_id`, `event_index`, `state_version` or `simulation_tick`; the node must be Ready. Rejections are traced as `response_discarded` (`wrong_session`, `inconsistent` or `duplicate`) and never actuate |
+| Match | The transaction must be open in the pending table (16 entries). Its stored association/calibration must equal the installed one; otherwise the response is discarded (`ret`) and the transaction ends as a local timeout. At or after `t0` + 50 ms it is retired as a local timeout. The response time stamp and the expiry check are done together under the trace lock (`trace_record_response()`); a response that would be recorded at or after the expiry becomes a local timeout plus a `late` discard; later responses are counted as `late`, repeated ones as `dup`, and neither actuates |
 | Cue queue | Two entries; a hit cue replaces a queued miss when full; a repeated cue ID never actuates twice; a cue that cannot start before its transaction expires is suppressed. Every suppression is logged |
 | Output | **Evaluation:** the LED colour changes and stays until the next cue. Brightness follows the requested intensity; the duration (capped at 50 ms) is printed but not used for the LED |
 
@@ -104,6 +111,72 @@ The protocol answers **every** `controller_input` with exactly one `motion.v03.E
 
 `t1` is taken after the LED update has been written. For the motor, `t1` must be the measured
 drive onset, not the command.
+
+## Control plane (TCP 41040)
+
+`src/control.c` implements the node state machine of `documentation/docs/controller.md` over the
+physics control connection (same `motion.v03.Envelope`, four-byte big-endian length framing):
+
+| State | Entered by | LED |
+| --- | --- | --- |
+| Connecting | Wi-Fi up; TCP connect and `hello` (role `controller`, schema/profile SHA-256, `receive_udp_port`) | yellow |
+| Pairing | `hello_result` accepted: physics sender session, game session and writer epoch are stored | cyan |
+| Ready | `resume` with an installed association | white |
+| Suspended | `pause` | orange |
+| Fault | `hello` rejected; stays until a reset | red |
+
+| Message | Controller behaviour |
+| --- | --- |
+| `clock_exchange` (`response = false`) | Answered at once with the same `exchange_id` and `source_send_us`, `receiver_receive_us` = complete request frame, `receiver_send_us` = immediately before encoding. The ESP32 clock is never changed |
+| `association` | Installed only in Pairing or Suspended, for this controller and boot session, `request_seq = 0`, nonzero version and calibration, version above the installed one. Before the acknowledgement, pending transactions of the old binding become ineligible (they end as local timeouts) and queued cues are cancelled. A retry with the same `command_id` and content gets the same answer without installing again |
+| `control_command` | `pause`, `resume`, `run_start` (Ready, nonzero envelope `run_id`), `run_stop`; others are rejected as unsupported. Every command gets a result with the same `command_id`; a retry gets the cached result |
+| `heartbeat` | Sent every 250 ms: `heartbeat_seq`, node state, association version, CPU temperature (internal sensor), Wi-Fi RSSI, skipped control frames; battery invalid until E12. A heartbeat the TCP buffer cannot take is skipped and counted, never queued |
+| any frame | Refreshes liveness. No frame for 1 s, a zero/oversized length (> 4,400 bytes), an incomplete frame after 1 s, a malformed or non-canonical frame, a UDP body or another sender session close the connection |
+
+On link loss the run stops, the association and peer are dropped, queued cues are cancelled
+(`disconnect`) and the controller reconnects after 1 s; a new `hello`, clock setup and association
+are required. The console shows `NODE <old> -> <new>`, `RUN started` / `RUN stopped` and every
+command result.
+
+`CMakeLists.txt` computes `Hello.schema_sha256` and `Hello.profile_sha256` from `proto/motion.proto`
+and `proto/reference-profile.json` and stops the build if either file has CRLF line endings
+(`.gitattributes` keeps them LF).
+
+### Control stub (`tools/control_stub.py`)
+
+Plays the Pi physics side for one controller on a PC: TCP 41040 and UDP 41000. It checks `hello`
+against its own copy of the contract files, installs association v1, sends `resume` and
+`run_start`, a heartbeat every 250 ms and a clock exchange every second (prints `A B C D`, offset and
+delay), answers every Nth sample with a committed `HIT`/`MISS` and stops the run after `--duration`.
+
+```powershell
+python <path>\zero_blink\tools\control_stub.py --duration 10
+python <path>\zero_blink\tools\control_stub.py --repair-at 3 --e17-negative
+```
+
+| Option | Effect |
+| --- | --- |
+| `--duration S` | run length (default 10 s) |
+| `--feedback-every N` | answer every Nth sample (default 20) |
+| `--repair-at S` | pause, install association v2, resume; then answer the last v1 sample (must count as `ret`, never actuate) |
+| `--e17-negative` | once, send four `feedback_result` with wrong writer epoch, wrong game session, a repeated event identity and a commit identity on a failed outcome (all must count as `rej`) |
+| `--control-port`, `--udp-port`, `--bind`, `--proto-dir` | endpoints and contract files |
+
+### Silent peer (`tools/silent_peer.py`)
+
+Checks the 1 s control-link expiry: it accepts `hello`, installs association v1, sends `resume` and
+`run_start`, then after `--silent-after` seconds (default 2) stops sending anything while keeping the
+connection open. It reports the time from its last frame to the controller closing the connection
+and `PASS` if that is within 1.0–1.15 s, and counts the controller heartbeats received while silent.
+The controller must then stop the run and reconnect.
+
+```powershell
+python <path>\zero_blink\tools\silent_peer.py
+```
+
+Both tools use the same Python environment as `udp_receiver.py`. They are happy-path tools, not the
+fault-injecting stub of E18. `udp_receiver.py` alone no longer starts a run, and its placeholder
+game identities are rejected by the association checks.
 
 ## Transaction accounting and trace export
 
@@ -129,6 +202,24 @@ Thread priorities (lower number = more important): IMU 2, cue output 3, feedback
 sender 6, trace export 10. Sampling has the highest priority so that responses and cues do not delay
 the sampling boundaries.
 
+### Timing test points (logic analyzer)
+
+With `APP_TEST_POINTS 1` (`src/app_config.h`) four GPIOs mark the node's stage boundaries
+(`src/tp.c`). They only toggle pins and do not change sampling, sending or feedback.
+
+| GPIO | Signal | Measures |
+| --- | --- | --- |
+| 7 | high at `t0`, low after encoding | read and encode stage (budget 0.50 ms) |
+| 8 | high while `zsock_sendto()` runs | hand-over to the network stack (transmit stage) |
+| 9 | short pulse at candidate `tr` (complete datagram) | start of validate and activate |
+| 10 | short pulse after the cue output was written (`t1`) | end of validate and activate (budget 1.50 ms); for the motor compare with the actual drive signal |
+| 11 | short pulse when a cue response is decoded, matched, recorded and handed to the output thread | splits validate and activate |
+| 12 | short pulse when the output thread starts the cue output | splits validate and activate |
+
+`packet_send` in the trace now carries the time just **before** `zsock_sendto()` (start of the
+hand-over), so `packet_send - transaction_start` is the read and encode stage; the `sendto()`
+duration is only visible on GPIO8. Connect the analyzer ground to the board GND.
+
 Recording never blocks: records go into a 1,024-entry ring (32 bytes each); if it is full the
 record is lost, counted and later reported as a `log_drop` event in the controller's own sequence.
 `event_seq` is assigned on entry and the time is fixed under the ring lock, so times never decrease
@@ -137,10 +228,13 @@ response, is raised to the last recorded time if another thread recorded in betw
 thread exports the oldest records every 10 ms (reference value) as one `TraceBatch` of at most
 1,200 bytes and removes them only after a successful send; without Wi-Fi they wait in the ring.
 
-The **BOOT** button pauses sampling (no new transactions) and resumes it. It stands in for the
-`run_stop` / `run_start` control commands, which do not exist yet: pause, wait about one second
-(open transactions end within 50 ms and the ring is exported every 10 ms), then stop the collector,
-and the trace contains no transaction without a terminal outcome.
+Transactions start only between the `run_start` and `run_stop` control commands. After
+`run_stop`, wait about one second (open transactions end within 50 ms and the ring is exported
+every 10 ms), then stop the collector, and the trace contains no transaction without a terminal
+outcome. Trace batches keep an empty `run_id`, so the collector assigns the run: the ring numbers
+events per boot session, while trace-v1 numbers them per run, so a `run_id` appearing mid-session
+would break the sequence (run-scoped export belongs to TODO E20). `controller_input` carries the
+`run_id` from `run_start`.
 
 ### Trace collector (`tools/trace_collector.py`)
 
@@ -161,9 +255,10 @@ python <path>\zero_blink\tools\trace_collector.py --check <path>\debug-units
 | `--synthetic` | mark the run as generated/replayed evidence |
 | `--check DIR` | run `DIR/scripts/check_trace.py` on the output when stopping |
 
-Procedure: start the collector and `udp_receiver.py` on the PC whose address is
-`APP_TRACE_COLLECTOR_IPV4`, **then** reset the controller (RESET button), let it run, press **BOOT**
-on the controller, wait about one second, then stop the collector with Ctrl+C. The order matters:
+Procedure: start the collector and `control_stub.py` on the PC whose address is
+`APP_TRACE_COLLECTOR_IPV4`, **then** reset the controller (RESET button); the stub starts the run and
+stops it after `--duration`; wait about one second, then stop the collector with Ctrl+C. Hold the
+controller in reset while starting both tools: the stub accepts one connection only. The order matters:
 trace-v1 requires every event sequence from 0, so records sent before the collector listens make
 the trace incomplete. The auditor reports response and electrical
 timing (median, p95, p99), outcomes, drops, timeouts, cue suppression and any incomplete evidence.
@@ -190,16 +285,23 @@ python <path>\zero_blink\tools\plot_trace.py run-10hz.jsonl run-200hz.jsonl --sh
 ## Limitations
 
 - Sampling uses a timer, not the MPU-6050 data-ready interrupt; `t0` is the timer wake-up.
-- No `hello`, association or clock exchange; the placeholder fields above would be rejected by a
-  receiver that validates them according to `documentation/docs/protocol.md`.
 - A failed sensor read or a missed timer period is logged, not sent as a failure record.
-- `feedback_result`: the sender endpoint, game session, writer epoch, batch and event identity are
-  not checked against an association; there is no `hello`, so the receive port 41001 is a fixed
-  test value instead of `Hello.receive_udp_port`.
+- Control plane (E13–E17): built and tested only on `native_sim` with host sockets against
+  `tools/control_stub.py` (see [Control plane](#control-plane-tcp-41040)); not yet against the
+  real Pi control service, which does not exist, nor with fault injection (E18).
+- The `Heartbeat` message is a proposed contract change (documentation ADR 0015); a peer needs the
+  same `motion.proto` and profile bytes, or `hello` fails.
+- Clock exchange: the controller only answers Pi-initiated exchanges; `B` is taken when the frame is
+  complete in the control thread, `C` immediately before encoding the response, so thread wake-up
+  and encoding time are part of the observation.
+- `configure`, `commit_status`, `reset_session` and `subscribe_state` are rejected as unsupported;
+  the receiver endpoint is fixed in `app_config.h`, not taken from a configuration command.
+- The Pi is assumed to send `feedback_result` from the same physics sender session that answered
+  `hello` and from UDP port 41000.
+- Battery fields in the heartbeat stay `battery_valid = false` until the fuel gauge exists (E12).
 - `fault_output` (fault indication on timeout or disconnect) is not implemented; fault cues from the
   receiver only turn the LED red and are not traced as electrical output.
-- Ring capacity and export delay are fixed in `src/trace.c`, not taken from a run manifest; there is
-  no `run_id` from a control plane, so the collector assigns it.
+- Ring capacity and export delay are fixed in `src/trace.c`, not taken from a run manifest.
 - 2.4 GHz Wi-Fi only (ESP32-S3).
 
 ## Configuration
@@ -211,14 +313,16 @@ python <path>\zero_blink\tools\plot_trace.py run-10hz.jsonl run-200hz.jsonl --sh
 | | `APP_RECEIVER_PORT` | `41000` |
 | | `APP_CONTROLLER_ID` – nonzero, unique per controller | `1` |
 | | `APP_CLOCK_ID` | `1` |
-| | `APP_LOCAL_UDP_PORT` – controller port for sending and receiving feedback (test value) | `41001` |
+| | `APP_CONTROL_PORT` – Pi physics control port (same host as the receiver) | `41040` |
+| | `APP_HEARTBEAT_INTERVAL_MS`, `APP_CONNECTION_EXPIRY_MS` – heartbeat and link expiry (reference profile) | `250`, `1000` |
+| | `APP_CONTROL_ASSEMBLY_MS`, `APP_CONTROL_RETRY_MS` – frame assembly deadline, wait before reconnecting | `1000`, `1000` |
 | | `APP_TRANSACTION_EXPIRY_US` – local expiry after `t0` (reference profile) | `50000` |
 | | `APP_TRACE_COLLECTOR_IPV4`, `APP_TRACE_COLLECTOR_PORT` – trace collector | receiver address, `41030` |
 | `src/trace.c` | `TRACE_RING_CAPACITY`, `TRACE_EXPORT_DELAY_MS` | `1024`, `10` |
 | `src/imu.c` | `IMU_SAMPLE_RATE_HZ` – 200 per specification, 10 for readable console tests | `10` |
 | | `IMU_USE_SIMULATED_DATA` – `1` generated data, `0` MPU-6050 | `1` |
 | `src/udp_sender.c` | `SENDER_PRINT_DIVIDER` – console line every N samples (e.g. 20 at 200 Hz) | `1` |
-| overlay | I²C0 pins, MPU-6050 ranges (±16 g, ±2000 °/s), `smplrt-div = 39` (200 Hz), `&wifi` enabled | |
+| overlay | I²C0 pins, MPU-6050 ranges (±16 g, ±2000 °/s), `smplrt-div = 39` (200 Hz), `&wifi` and `&coretemp` enabled | |
 
 Simulated data: Z = 9.81 m/s² (gravity), a 0.5 Hz sine on accel X (±5 m/s²) and gyro Z (±2 rad/s).
 Without a connected MPU-6050 its driver only logs an initialisation error at boot.
@@ -412,7 +516,7 @@ python -c "import grpc_tools, google.protobuf; print(google.protobuf.__version__
    **Windows**, not in WSL: with the default NAT networking, WSL 2 is not reachable from the
    ESP32.
 2. Allow Python through Windows Defender Firewall for **private networks** when prompted
-   (UDP 41000).
+   (UDP 41000, and TCP 41040 for `control_stub.py`).
 3. Use Windows Terminal or the VS Code terminal for the pinned status line; otherwise add
    `--no-status-line`.
 
@@ -443,10 +547,14 @@ zero_blink/
 ├── proto/
 │   ├── motion.proto             # copy of documentation/spec/motion.proto
 │   ├── motion.options           # copy of documentation/scripts/contract/motion.options
+│   ├── reference-profile.json   # copy of documentation/spec/reference-profile.json (hash only)
 │   ├── trace.proto              # copy of documentation/spec/trace.proto
 │   └── trace.options            # copy of documentation/spec/trace.options
 ├── src/
-│   ├── main.c                   # boot LED, starts Wi-Fi
+│   ├── main.c                   # boot LED, starts Wi-Fi and the control connection
+│   ├── control.c / control.h    # node state machine, TCP 41040 control connection
+│   ├── control_codec.c / .h     # hello, clock exchange, association, command, heartbeat codec
+│   ├── health.c / health.h      # CPU temperature and Wi-Fi RSSI for the heartbeat
 │   ├── led.c / led.h            # WS2812 LED access (thread-safe)
 │   ├── imu.c / imu.h            # acquisition thread, simulated data, sample queue
 │   ├── motion_codec.c / .h      # controller_input encoding, feedback_result decoding
@@ -460,6 +568,8 @@ zero_blink/
 │   ├── wifi_credentials.h.example
 │   └── wifi_credentials.h       # local only, ignored by git
 └── tools/
+    ├── control_stub.py          # Pi physics control stub (hello, association, run, feedback)
+    ├── silent_peer.py           # control-link expiry check (peer goes silent during a run)
     ├── udp_receiver.py          # test receiver with statistics and feedback sender
     ├── trace_collector.py       # trace collector, writes trace-v1 JSONL
     └── plot_trace.py            # plots of trace-v1 runs
@@ -486,5 +596,8 @@ The overlay is included automatically for this target by `CMakeLists.txt`;
 | Collector shows no batches | `APP_TRACE_COLLECTOR_IPV4` wrong, firewall blocks UDP 41030, or no Wi-Fi |
 | `trace lost` increases | Export cannot keep up or the collector is unreachable while the ring fills; the trace is then incomplete |
 | Auditor: `expected exactly one transaction_start`, collector shows a first `event_seq` above 0 | The collector started after the controller; start it first, then reset the controller |
-| Auditor: `no terminal outcome at trace cutoff` | The collector was stopped while transactions were open; pause with BOOT first and wait about one second |
+| Auditor: `no terminal outcome at trace cutoff` | The collector was stopped while transactions were open; wait about one second after `run_stop` |
+| `Control connect … failed (-111)` repeating | No control service on `APP_RECEIVER_IPV4`:41040, or firewall; start `control_stub.py` and allow TCP 41040 |
+| Stub: `hello … REJECTED` | Schema or profile bytes differ between firmware and stub (often CRLF line endings); both must use identical `proto/` files |
+| `rej` increases | `feedback_result` from another endpoint, session, game session or writer epoch, or while not Ready (paused) |
 | Status line garbled in the receiver | Terminal without ANSI support: use Windows Terminal or `--no-status-line` |

@@ -92,6 +92,51 @@ static uint64_t stamp_locked(uint64_t mono_us)
 	return mono_us;
 }
 
+static void report_drops_locked(size_t reserve);
+
+bool trace_record_response(struct trace_record *rec, uint64_t t0_us, uint64_t expiry_us,
+			   uint64_t *tr_us)
+{
+	k_spinlock_key_t key = k_spin_lock(&lock);
+	uint64_t now = app_now_us();
+	uint64_t t = rec->mono_us;
+
+	// Same rule as stamp_locked(), but without committing the time yet.
+	if (t == 0 || t > now) {
+		t = now;
+	}
+	if (t < last_mono_us) {
+		t = last_mono_us;
+	}
+	*tr_us = t;
+	if (t - t0_us >= expiry_us) {
+		k_spin_unlock(&lock, key);
+		return false;
+	}
+
+	responses++;
+	report_drops_locked(1);
+	rec->mono_us = stamp_locked(t);
+	*tr_us = rec->mono_us;
+	if (ring_count < TRACE_RING_CAPACITY) {
+		ring_push_locked(rec);
+	} else {
+		dropped_total++;
+		dropped_unreported++;
+	}
+	k_spin_unlock(&lock, key);
+	return true;
+}
+
+uint64_t trace_order_time(uint64_t mono_us)
+{
+	k_spinlock_key_t key = k_spin_lock(&lock);
+	uint64_t t = (mono_us < last_mono_us) ? last_mono_us : mono_us;
+
+	k_spin_unlock(&lock, key);
+	return t;
+}
+
 // Reports ring loss in the producer's own sequence once there is room again.
 // Keeps one slot free so the triggering record is not lost as well.
 static void report_drops_locked(size_t reserve)
@@ -258,6 +303,11 @@ static size_t encode_batch(size_t n, uint64_t first_seq, uint64_t dropped, size_
 	motion_trace_v1_TraceEvent ev;
 	size_t used = 0;
 
+	// run_id stays empty: trace-v1 numbers event_seq from 0 per (run, source,
+	// session), but this ring numbers per boot session, so a run_id that appears
+	// mid-session would break the sequence and the collector rejects batches of a
+	// run it did not start. The collector assigns the run until the run manifest
+	// (TODO E20) defines run-scoped trace export.
 	bool ok = put_varint(&s, F_MAJOR, TRACE_WIRE_MAJOR) &&
 		  put_varint(&s, F_SOURCE_ID, APP_CONTROLLER_ID) &&
 		  put_bytes(&s, F_SOURCE_SESSION_ID, motion_codec_session_id(), MOTION_UUID_SIZE) &&

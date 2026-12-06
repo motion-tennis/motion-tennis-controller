@@ -12,6 +12,7 @@
 struct entry {
 	uint64_t request_seq;
 	uint64_t t0_us;
+	struct control_binding binding; // association/calibration at transmission
 	bool used;
 };
 
@@ -45,7 +46,7 @@ static const struct entry *history_find(const struct history *h, uint64_t reques
 static void expire_locked(uint64_t now_us)
 {
 	for (size_t i = 0; i < PENDING_CAPACITY; i++) {
-		if (table[i].used && now_us - table[i].t0_us > APP_TRANSACTION_EXPIRY_US) {
+		if (table[i].used && now_us - table[i].t0_us >= APP_TRANSACTION_EXPIRY_US) {
 			history_add(&expired, &table[i]);
 			table[i].used = false;
 			stats.timeouts++;
@@ -55,7 +56,8 @@ static void expire_locked(uint64_t now_us)
 	}
 }
 
-bool pending_add(uint64_t request_seq, uint64_t t0_us, uint64_t now_us)
+bool pending_add(uint64_t request_seq, uint64_t t0_us, uint64_t now_us,
+		 const struct control_binding *binding)
 {
 	bool added = false;
 
@@ -63,7 +65,8 @@ bool pending_add(uint64_t request_seq, uint64_t t0_us, uint64_t now_us)
 	expire_locked(now_us);
 	for (size_t i = 0; i < PENDING_CAPACITY; i++) {
 		if (!table[i].used) {
-			table[i] = (struct entry){ .request_seq = request_seq, .t0_us = t0_us, .used = true };
+			table[i] = (struct entry){ .request_seq = request_seq, .t0_us = t0_us,
+						   .binding = *binding, .used = true };
 			added = true;
 			break;
 		}
@@ -75,7 +78,8 @@ bool pending_add(uint64_t request_seq, uint64_t t0_us, uint64_t now_us)
 	return added;
 }
 
-enum pending_result pending_take(uint64_t request_seq, uint64_t now_us, uint64_t *t0_us)
+enum pending_result pending_take(uint64_t request_seq, uint64_t now_us,
+				 const struct control_binding *current, uint64_t *t0_us)
 {
 	enum pending_result result = PENDING_UNKNOWN;
 	const struct entry *old;
@@ -84,6 +88,11 @@ enum pending_result pending_take(uint64_t request_seq, uint64_t now_us, uint64_t
 	expire_locked(now_us);
 	for (size_t i = 0; i < PENDING_CAPACITY; i++) {
 		if (table[i].used && table[i].request_seq == request_seq) {
+			if (table[i].binding.association_version != current->association_version ||
+			    table[i].binding.calibration_id != current->calibration_id) {
+				result = PENDING_RETIRED;
+				break;
+			}
 			*t0_us = table[i].t0_us;
 			history_add(&completed, &table[i]);
 			table[i].used = false;
@@ -92,6 +101,8 @@ enum pending_result pending_take(uint64_t request_seq, uint64_t now_us, uint64_t
 		}
 	}
 	if (result == PENDING_UNKNOWN) {
+		// History entries are classified by transaction only: a duplicate or
+		// late response never actuates, whatever its binding.
 		if (history_find(&completed, request_seq) != NULL) {
 			result = PENDING_DUPLICATE;
 		} else if ((old = history_find(&expired, request_seq)) != NULL) {
@@ -101,6 +112,23 @@ enum pending_result pending_take(uint64_t request_seq, uint64_t now_us, uint64_t
 	}
 	k_mutex_unlock(&lock);
 	return result;
+}
+
+void pending_retire_late(uint64_t request_seq)
+{
+	k_mutex_lock(&lock, K_FOREVER);
+	for (size_t i = 0; i < HISTORY_SIZE; i++) {
+		struct entry *e = &completed.e[i];
+
+		if (e->used && e->request_seq == request_seq) {
+			history_add(&expired, e);
+			e->used = false;
+			stats.timeouts++;
+			trace_transaction(TRACE_TRANSACTION_TIMEOUT, request_seq);
+			break;
+		}
+	}
+	k_mutex_unlock(&lock);
 }
 
 void pending_expire(uint64_t now_us)
