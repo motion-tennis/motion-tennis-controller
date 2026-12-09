@@ -323,9 +323,10 @@ python <path>\zero_blink\tools\plot_trace.py run-10hz.jsonl run-200hz.jsonl --sh
 | | `APP_TRACE_COLLECTOR_IPV4`, `APP_TRACE_COLLECTOR_PORT` – trace collector | receiver address, `41030` |
 | `src/trace.c` | `TRACE_RING_CAPACITY`, `TRACE_EXPORT_DELAY_MS` | `1024`, `10` |
 | `src/imu.c` | `IMU_SAMPLE_RATE_HZ` – 200 per specification, 10 for readable console tests | `10` |
-| | `IMU_USE_SIMULATED_DATA` – `1` generated data, `0` MPU-6050 | `1` |
+| | `IMU_USE_SIMULATED_DATA` – `1` generated data, `0` MPU-6050 | `0` |
+| | `IMU_DLPF_CFG` – MPU-6050 low-pass filter written at boot (`2`: ≈ 94/98 Hz, 1 kHz base rate) | `2` |
 | `src/udp_sender.c` | `SENDER_PRINT_DIVIDER` – console line every N samples (e.g. 20 at 200 Hz) | `1` |
-| overlay | I²C0 pins, MPU-6050 ranges (±16 g, ±2000 °/s), `smplrt-div = 39` (200 Hz), `&wifi` and `&coretemp` enabled | |
+| overlay | I²C0 pins, MPU-6050 ranges (±16 g, ±2000 °/s), `smplrt-div = 4` (1 kHz / 5 = 200 Hz with the DLPF), `&wifi` and `&coretemp` enabled | |
 
 Simulated data: Z = 9.81 m/s² (gravity), a 0.5 Hz sine on accel X (±5 m/s²) and gyro Z (±2 rad/s).
 Without a connected MPU-6050 its driver only logs an initialisation error at boot.
@@ -585,8 +586,25 @@ python -c "import grpc_tools, google.protobuf; print(google.protobuf.__version__
 | XDA, XCL | not connected |
 
 I²C0 runs at 400 kHz. Most breakouts (e.g. GY-521) have 4.7 kΩ pull-ups; without them, add 4.7 kΩ
-from SDA and SCL to 3V3. The Zephyr driver does not configure the DLPF, so the sensor rate is
-8 kHz / (1 + `smplrt-div`). Set `IMU_USE_SIMULATED_DATA` to `0` to read the sensor.
+from SDA and SCL to 3V3. The Zephyr driver sets the ranges and `smplrt-div` but not the DLPF, so
+`src/imu.c` writes `IMU_DLPF_CFG` to `CONFIG` (0x1A) after the driver start; the sensor rate is then
+1 kHz / (1 + `smplrt-div`). It then reads back `WHO_AM_I`, `SMPLRT_DIV`, `CONFIG`, `GYRO_CONFIG` and
+`ACCEL_CONFIG` and logs them in one line, for example (expected values; not yet observed on the
+device):
+
+```text
+<inf> imu: IMU readback: WHO_AM_I=0x68 SMPLRT_DIV=4 CONFIG=0x02 (DLPF_CFG=2) GYRO_CONFIG=0x18 (+-2000 dps) ACCEL_CONFIG=0x18 (+-16 g) -> sensor rate 200 Hz
+```
+
+A filter, divider, rate or range that differs from the devicetree stops the acquisition with an
+error (no samples are sent). A `WHO_AM_I` other than 0x68 (MPU-6500 family) is logged as a warning,
+because those chips filter the accelerometer with `ACCEL_CONFIG2`, which is not configured.
+`IMU_USE_SIMULATED_DATA` selects generated data instead of the sensor.
+
+Checks for TODO E01 (see [QUICKSTART.md](QUICKSTART.md#imu-checks-todo-e01-and-e02)):
+`tools/check_imu_static.py` evaluates a six-pose recording against the static criteria, and
+`overlays/imu_saturation_test.overlay` narrows the ranges to ±2 g / ±250 °/s so that shaking by
+hand saturates the sensor (`SAT` in the console, `saturated` in the recording).
 
 ## Project structure
 
@@ -596,7 +614,8 @@ zero_blink/
 ├── prj.conf                     # Kconfig: LED, I2C/sensor, nanopb, Wi-Fi/networking
 ├── overlays/
 │   ├── esp32s3_zero_esp32s3_procpu.overlay   # I2C0 + MPU-6050, Wi-Fi enabled
-│   └── esp32_wl_dev.overlay     # extra overlay for the ESP32 WL-DEV board (I2C on GPIO4/5)
+│   ├── esp32_wl_dev.overlay     # extra overlay for the ESP32 WL-DEV board (I2C on GPIO4/5)
+│   └── imu_saturation_test.overlay  # ±2 g / ±250 °/s for the saturation test only
 ├── proto/
 │   ├── motion.proto             # copy of documentation/spec/motion.proto
 │   ├── motion.options           # copy of documentation/scripts/contract/motion.options
@@ -629,6 +648,7 @@ zero_blink/
     ├── plot_trace.py            # plots of trace-v1 runs
     ├── plot_imu.py              # static plot of an IMU recording
     ├── replay_imu.py            # IMU recording replayed as a moving racket
+    ├── check_imu_static.py      # six-pose static check of TODO E01
     └── tests/                   # pytest suite of the tools
 ```
 

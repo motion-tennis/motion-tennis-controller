@@ -1,0 +1,15 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Test overlay for E01: narrowest ranges, so shaking the board by hand drives
+ * the sensor into saturation and sensor_saturated / "SAT" can be checked.
+ * src/imu.c takes the full scale from these properties. Never use it for a
+ * real run. Apply as an additional overlay, e.g.:
+ *
+ *   -DEXTRA_DTC_OVERLAY_FILE="<zero_blink>/overlays/esp32_wl_dev.overlay;<zero_blink>/overlays/imu_saturation_test.overlay"
+ */
+
+&mpu6050 {
+	accel-fs = <2>;
+	gyro-fs = <250>;
+};

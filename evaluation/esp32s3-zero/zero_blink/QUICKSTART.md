@@ -54,6 +54,42 @@ saturated samples. Saves a PNG next to the CSV; `--show` also opens a window.
 ~/zephyrproject/.venv/bin/python tools/plot_imu.py tools/recordings/imu-20261209-231440.csv --show
 ```
 
+## IMU checks (TODO E01 and E02)
+
+The firmware is built in the Zephyr v4.4.0 workspace `~/zephyrproject-v4.4`. Normal build and flash
+for the WL-DEV board:
+
+```bash
+source ~/zephyrproject/.venv/bin/activate
+export ZEPHYR_BASE=~/zephyrproject-v4.4/zephyr
+E=~/dev/hgb/drs/motion-tennis-controller/evaluation/esp32s3-zero
+cd ~/zephyrproject-v4.4
+west build -p -b esp32s3_zero/esp32s3/procpu $E/zero_blink -d build/zero_blink -- -DBOARD_ROOT=$E/board -DEXTRA_DTC_OVERLAY_FILE=$E/zero_blink/overlays/esp32_wl_dev.overlay
+west flash -d build/zero_blink
+```
+
+1. **Register readback (E01, E02):** after a reset the console shows one `IMU readback:` line with
+   `WHO_AM_I`, `SMPLRT_DIV=4`, `DLPF_CFG=2`, the ranges and `sensor rate 200 Hz`. An `<err>` line
+   means the configuration was not verified and no samples are sent.
+2. **Static six-pose test (E01):** record (see above) and hold the board still for at least 3 s in
+   each of six poses: lying flat face up and face down, and on each of its four edges. Move it
+   between the poses. Then:
+
+   ```bash
+   ~/zephyrproject/.venv/bin/python tools/check_imu_static.py tools/recordings/<file>.csv
+   ```
+
+   It lists every rest period with its pose, the gravity axis reading and the gyro bias, and ends
+   with `PASS`, `FAIL` or `INCOMPLETE` (missing poses).
+3. **Saturation (E01):** build with the narrow test ranges, then shake the board hard: the console
+   status lines must show `SAT`, a recording must contain `saturated` = 1 and `plot_imu.py` must
+   count saturated samples. Flash the normal build afterwards.
+
+   ```bash
+   west build -p -b esp32s3_zero/esp32s3/procpu $E/zero_blink -d build/zero_blink_sat -- -DBOARD_ROOT=$E/board "-DEXTRA_DTC_OVERLAY_FILE=$E/zero_blink/overlays/esp32_wl_dev.overlay;$E/zero_blink/overlays/imu_saturation_test.overlay"
+   west flash -d build/zero_blink_sat
+   ```
+
 ## Show the ESP32 console continuously
 
 Wi-Fi status and one status line per sample. The port may be `/dev/ttyACM0` or `/dev/ttyACM1`

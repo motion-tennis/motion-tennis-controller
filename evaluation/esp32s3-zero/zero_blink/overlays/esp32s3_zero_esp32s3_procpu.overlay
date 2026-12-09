@@ -48,11 +48,12 @@
 		accel-fs = <16>;
 		gyro-fs = <2000>;
 		/*
-		 * The Zephyr driver does not configure the DLPF, so the gyro base
-		 * rate is 8 kHz: rate = 8 kHz / (1 + smplrt-div).
-		 * 39 -> 200 Hz as required by the specification.
+		 * The Zephyr driver does not configure the DLPF; src/imu.c sets it
+		 * (IMU_DLPF_CFG), which makes the base rate 1 kHz:
+		 * rate = 1 kHz / (1 + smplrt-div), 4 -> 200 Hz as required by the
+		 * specification. imu.c reads all of it back at boot.
 		 */
-		smplrt-div = <39>;
+		smplrt-div = <4>;
 	};
 };
 

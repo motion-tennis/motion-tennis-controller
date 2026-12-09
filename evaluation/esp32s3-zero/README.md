@@ -169,7 +169,7 @@ service.
 
 These are test simplifications to be resolved in the clean firmware, not contract changes:
 
-- Timer-driven polling instead of the MPU-6050 data-ready interrupt; `t0` is the timer wake-up and the DLPF/divider are not read back.
+- Timer-driven polling instead of the MPU-6050 data-ready interrupt; `t0` is the timer wake-up. The DLPF, divider and ranges are set and read back at boot (TODO E02), but the sensor's output cadence is not measured.
 - The control plane (`hello`, clock-exchange responder, association, heartbeat, `pause`/`resume`/`run_start`/`run_stop`) and the association checks of `feedback_result` are implemented (TODO E13–E17), but tested only on `native_sim` against `zero_blink/tools/control_stub.py`, not against a Pi control service or with fault injection. The heartbeat uses the proposed `Heartbeat` message of documentation ADR 0015. `battery_millivolts` is still a placeholder; calibration is only the installed `calibration_id`.
 - The LED stands in for the vibration motor; `t1` is the LED write, not a measured drive onset.
 - Trace export implements the proposed live wire encoding (documentation ADR 0013); no `fault_output`, no run manifest, fixed ring capacity and export delay, collector-assigned trace `run_id` (`controller_input` carries the `run_id` from `run_start`).

@@ -6,6 +6,7 @@
 #include <math.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
+#include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/logging/log.h>
 
@@ -25,10 +26,19 @@ LOG_MODULE_REGISTER(imu, LOG_LEVEL_INF);
 // 1: send generated data (no MPU-6050 needed), 0: read the real sensor.
 #define IMU_USE_SIMULATED_DATA 0
 
-// Full-scale ranges, must match accel-fs / gyro-fs in the overlay.
-#define IMU_ACCEL_FULL_SCALE_M_S2 (16.0f * 9.80665f)
-#define IMU_GYRO_FULL_SCALE_RAD_S (2000.0f * 3.14159265f / 180.0f)
+// Full-scale ranges as configured by the driver from accel-fs / gyro-fs in the
+// devicetree (an extra overlay may narrow them, e.g. for the saturation test).
+#define IMU_NODE                  DT_ALIAS(imu0)
+#define IMU_ACCEL_FS_G            DT_PROP(IMU_NODE, accel_fs)
+#define IMU_GYRO_FS_DPS           DT_PROP(IMU_NODE, gyro_fs)
+#define IMU_ACCEL_FULL_SCALE_M_S2 (IMU_ACCEL_FS_G * 9.80665f)
+#define IMU_GYRO_FULL_SCALE_RAD_S (IMU_GYRO_FS_DPS * 3.14159265f / 180.0f)
 #define IMU_SATURATION_FRACTION   0.98f
+
+// Digital low-pass filter (register CONFIG, DLPF_CFG 1..6 gives a 1 kHz base
+// rate). 2: about 94 Hz accel / 98 Hz gyro bandwidth, below the 100 Hz Nyquist
+// limit of 200 Hz sampling, at about 3 ms filter delay (MPU-6050 register map).
+#define IMU_DLPF_CFG 2
 
 // Pending capacity from the specification (16 entries = 80 ms at 200 Hz).
 #define IMU_QUEUE_LENGTH 16
@@ -102,7 +112,17 @@ static bool imu_init(void)
 
 #else // IMU_USE_SIMULATED_DATA
 
-static const struct device *const imu = DEVICE_DT_GET(DT_ALIAS(imu0));
+static const struct device *const imu = DEVICE_DT_GET(IMU_NODE);
+static const struct i2c_dt_spec imu_i2c = I2C_DT_SPEC_GET(IMU_NODE);
+
+// MPU-6050 registers (register map rev. 4.2).
+#define REG_SMPLRT_DIV   0x19
+#define REG_CONFIG       0x1A
+#define REG_GYRO_CONFIG  0x1B
+#define REG_ACCEL_CONFIG 0x1C
+#define REG_WHO_AM_I     0x75
+#define FS_SEL_MASK      0x18
+#define DLPF_CFG_MASK    0x07
 
 static int read_sample(struct imu_sample *s)
 {
@@ -125,10 +145,81 @@ static int read_sample(struct imu_sample *s)
 	return 0;
 }
 
+// Index of value in 1, 2, 4, 8 times base (the FS_SEL / AFS_SEL encoding).
+static uint8_t fs_index(uint32_t value, uint32_t base)
+{
+	uint8_t i = 0;
+
+	while (i < 3 && (base << i) != value) {
+		i++;
+	}
+	return i;
+}
+
+// Sets the DLPF (the driver leaves it at its reset value) and reads back every
+// register that defines the sample stream. A mismatch stops the acquisition:
+// a stream with an unknown filter, rate or range must not be sent.
+static bool imu_configure(void)
+{
+	uint8_t who, div, cfg, gyro_cfg, accel_cfg;
+
+	if (i2c_reg_update_byte_dt(&imu_i2c, REG_CONFIG, DLPF_CFG_MASK, IMU_DLPF_CFG) != 0 ||
+	    i2c_reg_read_byte_dt(&imu_i2c, REG_WHO_AM_I, &who) != 0 ||
+	    i2c_reg_read_byte_dt(&imu_i2c, REG_SMPLRT_DIV, &div) != 0 ||
+	    i2c_reg_read_byte_dt(&imu_i2c, REG_CONFIG, &cfg) != 0 ||
+	    i2c_reg_read_byte_dt(&imu_i2c, REG_GYRO_CONFIG, &gyro_cfg) != 0 ||
+	    i2c_reg_read_byte_dt(&imu_i2c, REG_ACCEL_CONFIG, &accel_cfg) != 0) {
+		LOG_ERR("IMU register access failed");
+		return false;
+	}
+
+	uint8_t dlpf = cfg & DLPF_CFG_MASK;
+	uint32_t base_hz = (dlpf >= 1 && dlpf <= 6) ? 1000 : 8000;
+	uint32_t rate_hz = base_hz / (1 + div);
+	uint8_t gyro_sel = (gyro_cfg & FS_SEL_MASK) >> 3;
+	uint8_t accel_sel = (accel_cfg & FS_SEL_MASK) >> 3;
+
+	LOG_INF("IMU readback: WHO_AM_I=0x%02x SMPLRT_DIV=%u CONFIG=0x%02x (DLPF_CFG=%u) "
+		"GYRO_CONFIG=0x%02x (+-%u dps) ACCEL_CONFIG=0x%02x (+-%u g) -> sensor rate %u Hz",
+		who, div, cfg, dlpf, gyro_cfg, 250U << gyro_sel, accel_cfg, 2U << accel_sel,
+		rate_hz);
+
+	bool ok = true;
+
+	if (dlpf != IMU_DLPF_CFG || div != DT_PROP(IMU_NODE, smplrt_div)) {
+		LOG_ERR("IMU filter/divider readback differs: DLPF_CFG %u (want %u), "
+			"SMPLRT_DIV %u (want %u)", dlpf, IMU_DLPF_CFG, div,
+			DT_PROP(IMU_NODE, smplrt_div));
+		ok = false;
+	}
+	if (rate_hz != IMU_SAMPLE_RATE_HZ) {
+		LOG_ERR("IMU sensor rate %u Hz differs from the sampling rate %u Hz", rate_hz,
+			IMU_SAMPLE_RATE_HZ);
+		ok = false;
+	}
+	if (gyro_sel != fs_index(IMU_GYRO_FS_DPS, 250) ||
+	    accel_sel != fs_index(IMU_ACCEL_FS_G, 2)) {
+		LOG_ERR("IMU range readback differs from the devicetree (+-%u dps, +-%u g)",
+			IMU_GYRO_FS_DPS, IMU_ACCEL_FS_G);
+		ok = false;
+	}
+	if (who != 0x68) {
+		// MPU-6500 family (0x70, 0x71, 0x74) filters the accelerometer with
+		// ACCEL_CONFIG2 (0x1D), which is not configured here.
+		LOG_WRN("WHO_AM_I 0x%02x is not an MPU-6050 (0x68): accel DLPF not configured",
+			who);
+	}
+	return ok;
+}
+
 static bool imu_init(void)
 {
 	if (!device_is_ready(imu)) {
 		LOG_ERR("%s not ready, check wiring and I2C address", imu->name);
+		return false;
+	}
+	if (!imu_configure()) {
+		LOG_ERR("IMU configuration not verified, acquisition stopped");
 		return false;
 	}
 	LOG_INF("Using %s", imu->name);
