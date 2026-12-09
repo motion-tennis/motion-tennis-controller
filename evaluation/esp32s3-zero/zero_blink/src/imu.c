@@ -23,7 +23,7 @@ LOG_MODULE_REGISTER(imu, LOG_LEVEL_INF);
 #define IMU_SAMPLE_RATE_HZ 200
 
 // 1: send generated data (no MPU-6050 needed), 0: read the real sensor.
-#define IMU_USE_SIMULATED_DATA 1
+#define IMU_USE_SIMULATED_DATA 0
 
 // Full-scale ranges, must match accel-fs / gyro-fs in the overlay.
 #define IMU_ACCEL_FULL_SCALE_M_S2 (16.0f * 9.80665f)
@@ -57,13 +57,10 @@ void imu_get_stage_stats(struct imu_stage_stats *out)
 K_TIMER_DEFINE(imu_timer, NULL, NULL);
 
 static atomic_t overloaded;
-static atomic_t paused;
 
-void imu_toggle_sampling(void)
+uint32_t imu_overloaded_count(void)
 {
-	bool now_paused = !atomic_xor(&paused, 1);
-
-	printk("Sampling %s\n", now_paused ? "PAUSED (press BOOT to resume)" : "RESUMED");
+	return (uint32_t)atomic_get(&overloaded);
 }
 
 static bool is_saturated(const struct imu_sample *s)

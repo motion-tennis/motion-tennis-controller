@@ -2,3 +2,4 @@
 src/wifi_credentials.h
 tools/traces/
 __pycache__/
+tools/recordings/

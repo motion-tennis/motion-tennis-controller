@@ -1,0 +1,35 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Extra overlay for the custom "ESP32 WL-DEV 1.0.0" board
+ * (ESP32-S3-WROOM-1-N16R2, native USB), built with the esp32s3_zero board
+ * definition. Apply on top of the default overlay:
+ *
+ *   west build ... -- -DBOARD_ROOT=<board> \
+ *     -DEXTRA_DTC_OVERLAY_FILE=<zero_blink>/overlays/esp32_wl_dev.overlay
+ *
+ * MPU-6050 on the 8-pin HEADER (traced in the PCB layout to module pins 4 and
+ * 5, i.e. GPIO4 and GPIO5):
+ *   SCL  -> HEADER 1 (GPIO4)
+ *   SDA  -> HEADER 2 (GPIO5)
+ *   INT  -> HEADER IO41 (data-ready, only used once a trigger mode is enabled;
+ *          GPIO4 of the default overlay is SCL on this board)
+ *   AD0  -> open or GND (address 0x68)
+ *   VCC  -> 3V3, GND -> GND
+ */
+
+#include <zephyr/dt-bindings/pinctrl/esp32s3-pinctrl.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+&pinctrl {
+	i2c0_default: i2c0_default {
+		group1 {
+			pinmux = <I2C0_SDA_GPIO5>,
+				 <I2C0_SCL_GPIO4>;
+		};
+	};
+};
+
+&mpu6050 {
+	int-gpios = <&gpio1 9 GPIO_ACTIVE_HIGH>; /* GPIO41 = gpio1 pin 9 */
+};

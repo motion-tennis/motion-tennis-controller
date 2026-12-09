@@ -19,6 +19,10 @@ Optional checks:
                    wrong writer epoch, wrong game session, duplicate event
                    identity and a commit identity on a failed outcome
 
+Recording:
+  --record FILE    write every received controller_input to a CSV file
+                   (IMU values and timestamps), for tools/plot_imu.py
+
 This is a happy-path test tool, not the fault-injecting stub of E18 (no delay,
 loss or reordering). Requires: protobuf and grpcio-tools (the S0 versions in
 documentation/scripts/contract/requirements.txt).
@@ -43,6 +47,11 @@ PROTO_DIR = HERE.parent / "proto"
 
 PI_SENDER_ID = 100
 PI_CLOCK_ID = 7
+
+# CSV columns written by --record. rx_us is the stub's receive time (its own
+# clock); t0_us and capture_us are on the controller's clock.
+RECORD_HEADER = ("rx_us,sample_id,t0_us,capture_us,association_version,"
+                 "ax_m_s2,ay_m_s2,az_m_s2,gx_rad_s,gy_rad_s,gz_rad_s,saturated")
 
 
 def load_schema(proto_dir):
@@ -81,6 +90,12 @@ class Stub:
         self.expected_schema = hashlib.sha256((args.proto_dir / "motion.proto").read_bytes()).digest()
         self.expected_profile = hashlib.sha256(
             (args.proto_dir / "reference-profile.json").read_bytes()).digest()
+        self.record = None         # CSV file for --record
+        if args.record:
+            args.record.parent.mkdir(parents=True, exist_ok=True)
+            self.record = open(args.record, "w", newline="")
+            self.record.write(RECORD_HEADER + "\n")
+            print(f"Recording every controller_input to {args.record}")
 
     # -- framing -----------------------------------------------------------
 
@@ -240,6 +255,12 @@ class Stub:
         version = sample.association_version
         self.inputs_by_version[version] = self.inputs_by_version.get(version, 0) + 1
         self.last_input[version] = (sample, addr)
+        if self.record:
+            a, g = sample.specific_force_m_s2, sample.angular_velocity_rad_s
+            self.record.write(f"{now_us()},{sample.sample_id},{sample.t0_us},"
+                              f"{sample.capture.value_us},{version},"
+                              f"{a.x:.5f},{a.y:.5f},{a.z:.5f},{g.x:.5f},{g.y:.5f},{g.z:.5f},"
+                              f"{int(sample.sensor_saturated)}\n")
         if env.run_id != self.run_id:
             print(f"   input {sample.sample_id}: run_id {env.run_id.hex()} != run_start")
         if sample.sample_id % self.args.feedback_every:
@@ -391,6 +412,8 @@ def main():
                         help="send feedback_result the controller must reject")
     parser.add_argument("--proto-dir", type=Path, default=PROTO_DIR,
                         help="directory with motion.proto and reference-profile.json")
+    parser.add_argument("--record", type=Path,
+                        help="write every received controller_input to this CSV file")
     args = parser.parse_args()
     pb = load_schema(args.proto_dir)
     random.seed()
@@ -403,6 +426,10 @@ def main():
         print(f"\nAborted. Stats: {stub.stats}; inputs per association version: "
               f"{stub.inputs_by_version}")
         sys.exit(130)
+    finally:
+        if stub.record:
+            stub.record.close()
+            print(f"Recorded {stub.stats['inputs']} inputs to {args.record}")
 
 
 if __name__ == "__main__":
