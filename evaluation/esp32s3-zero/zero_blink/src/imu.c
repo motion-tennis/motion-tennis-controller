@@ -204,10 +204,11 @@ static bool imu_configure(void)
 		ok = false;
 	}
 	if (who != 0x68) {
-		// MPU-6500 family (0x70, 0x71, 0x74) filters the accelerometer with
+		// Compatibles and clones (e.g. 0x72) are driven with the MPU-6050
+		// register map. On MPU-6500-family chips the accelerometer filter is
 		// ACCEL_CONFIG2 (0x1D), which is not configured here.
-		LOG_WRN("WHO_AM_I 0x%02x is not an MPU-6050 (0x68): accel DLPF not configured",
-			who);
+		LOG_WRN("WHO_AM_I 0x%02x is not 0x68 (MPU-6050): register map assumed, "
+			"accelerometer filter unverified", who);
 	}
 	return ok;
 }

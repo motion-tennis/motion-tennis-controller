@@ -589,16 +589,22 @@ I²C0 runs at 400 kHz. Most breakouts (e.g. GY-521) have 4.7 kΩ pull-ups; witho
 from SDA and SCL to 3V3. The Zephyr driver sets the ranges and `smplrt-div` but not the DLPF, so
 `src/imu.c` writes `IMU_DLPF_CFG` to `CONFIG` (0x1A) after the driver start; the sensor rate is then
 1 kHz / (1 + `smplrt-div`). It then reads back `WHO_AM_I`, `SMPLRT_DIV`, `CONFIG`, `GYRO_CONFIG` and
-`ACCEL_CONFIG` and logs them in one line, for example (expected values; not yet observed on the
-device):
+`ACCEL_CONFIG` and logs them in one line, as observed on the ESP32 WL-DEV board (2026-12-09):
 
 ```text
-<inf> imu: IMU readback: WHO_AM_I=0x68 SMPLRT_DIV=4 CONFIG=0x02 (DLPF_CFG=2) GYRO_CONFIG=0x18 (+-2000 dps) ACCEL_CONFIG=0x18 (+-16 g) -> sensor rate 200 Hz
+<inf> imu: IMU readback: WHO_AM_I=0x72 SMPLRT_DIV=4 CONFIG=0x02 (DLPF_CFG=2) GYRO_CONFIG=0x18 (+-2000 dps) ACCEL_CONFIG=0x18 (+-16 g) -> sensor rate 200 Hz
+<wrn> imu: WHO_AM_I 0x72 is not 0x68 (MPU-6050): register map assumed, accelerometer filter unverified
 ```
 
+The breakout on that board is a clone with `WHO_AM_I` 0x72, which the Zephyr v4.4.0 driver rejects.
+It only works with a local, untracked patch in the Zephyr workspace
+(`drivers/sensor/tdk/mpu6050/mpu6050.c`, `mpu6050_init()`: accept `id == 0x72` as
+`DEVICE_TYPE_MPU6050`); without it the console shows `mpu6050@68 not ready`.
+
 A filter, divider, rate or range that differs from the devicetree stops the acquisition with an
-error (no samples are sent). A `WHO_AM_I` other than 0x68 (MPU-6500 family) is logged as a warning,
-because those chips filter the accelerometer with `ACCEL_CONFIG2`, which is not configured.
+error (no samples are sent). A `WHO_AM_I` other than 0x68 is logged as a warning: the MPU-6050
+register map is assumed, and MPU-6500-family chips would filter the accelerometer with
+`ACCEL_CONFIG2`, which is not configured.
 `IMU_USE_SIMULATED_DATA` selects generated data instead of the sensor.
 
 Checks for TODO E01 (see [QUICKSTART.md](QUICKSTART.md#imu-checks-todo-e01-and-e02)):
@@ -663,7 +669,8 @@ The overlay is included automatically for this target by `CMakeLists.txt`;
 | `Connection failed (…)`, retrying | Wrong SSID/password, 5 GHz-only network or unsupported security mode |
 | Connected but `not_sent` increases | No IPv4 address yet, or wrong `APP_RECEIVER_IPV4` |
 | `sent` increases but the receiver shows nothing | Firewall, receiver in WSL instead of Windows, wrong IP or different network (guest Wi-Fi with client isolation) |
-| `<err> imu: mpu6050@68 not ready …` | Check wiring, power and AD0. The driver accepts `WHO_AM_I` 0x68 (MPU-6050), 0x70 (MPU-6500), 0x71 (MPU-9250) and 0x19 (MPU-6880) |
+| `<err> imu: mpu6050@68 not ready …` | Check wiring, power and AD0. The driver accepts `WHO_AM_I` 0x68 (MPU-6050), 0x70 (MPU-6500), 0x71 (MPU-9250) and 0x19 (MPU-6880); the clone on the WL-DEV board reports 0x72 and needs the local driver patch (see [MPU-6050 wiring](#mpu-6050-wiring)) |
+| `<err> imu: IMU … readback differs …`, `configuration not verified` | The sensor did not take the filter, divider or range from the devicetree; no samples are sent. Check the readback line and the overlays |
 | `Sample …: read failed (-5)` | I²C NACK or bus error: pull-ups, loose wires, SDA/SCL swapped |
 | CMake: `'protoc' not found`, nanopb generator errors | Install `protobuf-compiler` and `pip install protobuf grpcio-tools` in the workspace venv |
 | Kconfig `MBEDTLS … y-selected`, CMake `tf-psa-crypto … not an existing directory` | Missing west modules; extend the project filter as shown above |
