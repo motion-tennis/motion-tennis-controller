@@ -1,6 +1,6 @@
 # ESP32 controller – open implementation items
 
-Status: 2026-12-05 (E13–E17 added) · Baseline: `motion-tennis-controller` branch `eval/esp32s3-zero` @ `3ff21fa`, firmware `evaluation/esp32s3-zero/zero_blink`, M4 report R3 (2026-12-03, chapters 5 and 8).
+Status: 2026-12-09 (E01 progress on the ESP32 WL-DEV board, E29–E31 added) · Baseline: `motion-tennis-controller` branch `eval/esp32s3-zero` @ `3ff21fa`, firmware `evaluation/esp32s3-zero/zero_blink`, M4 report R3 (2026-12-03, chapters 5 and 8).
 
 This file (`docs/esp32-implementation-todo.md`) is the team's shared work list for the ESP32 controller. It is maintained only here in the repository; changes go through a task branch like code.
 
@@ -20,10 +20,12 @@ Legend: **Ref.** = requirement / test ID / open point from M4 · **Done when** =
 - [ ] **E01 – Bring up the real MPU-6050 on the device**
   `IMU_USE_SIMULATED_DATA = 0`, check WHO_AM_I, read back the ranges (±16 g / ±2000 °/s), test static orientation and saturation.
   Ref.: OP-01, CN-IO-01/02/03 · Done when: |a| = 9.81 ± 0.3 m/s² per axis, gyro at rest < 0.05 rad/s, `sensor_saturated` works.
+  Status 2026-12-09 (in progress): the sensor is read on the ESP32 WL-DEV 1.0.0 board (MPU-6050 breakout, `overlays/esp32_wl_dev.overlay`), `IMU_USE_SIMULATED_DATA = 0` is the default on branch `eval/wl-dev-bringup`. Three 20 s recordings: 200 Hz without missing samples, interval median 5.00 ms, p99 ≤ 5.17 ms. **Not met yet:** z reads 10.4 m/s² lying flat (offset ≈ +0.6 m/s², outside ±0.3) while −y on edge reads 9.8 m/s²; gyro at rest y ≈ 0.07 rad/s (above 0.05). Not checked yet: WHO_AM_I value, range readback, saturation (no saturated sample recorded). Offset correction → E31.
 - [ ] **E02 – Set and read back DLPF and sample divider explicitly**
   The Zephyr driver does not set the DLPF, so the sensor currently runs at 8 kHz/(1+39). Target: DLPF on, i.e. 1 kHz base rate and divider 4, giving 200 Hz. The values are read back and logged at boot.
   Ref.: README "Responsibilities", CN-IO-01 · Done when: the readback values are correct and the cadence is measured.
 - [ ] **E03 – Data-ready interrupt (GPIO4) as sampling boundary instead of `k_timer`**
+  Note 2026-12-09: on the ESP32 WL-DEV board GPIO4 is SCL; INT is wired to IO41 there (`overlays/esp32_wl_dev.overlay`).
   `t0` is taken early in the ISR. Missed edges are counted and never invented. `IMU_SAMPLE_RATE_HZ` must also be 200.
   Ref.: F-02, T-03, CN-IO-04, CN-T-01 · Done when: one transaction per edge, period 5.000 ms, p99 deviation ≤ ±0.5 ms.
 - [ ] **E04 – I²C error handling and failure records**
@@ -120,6 +122,16 @@ Legend: **Ref.** = requirement / test ID / open point from M4 · **Done when** =
   - CN-T-11: RAM, stack (≥ 20 % headroom) and CPU.
   - OP-16: 1,000 s analyzer run together with a trace run under the same Wi-Fi conditions.
 
+- [x] **E29 – Unit tests for the firmware modules and the tools**
+  ztest suite on `native_sim` for `pending.c`, `motion_codec.c` and `control_codec.c` (`zero_blink/tests/firmware`), compiled unchanged against fakes for the ESP32 timer and the trace recorder; pytest suite for `control_stub.py --record`, `plot_imu.py` and `replay_imu.py` (`zero_blink/tools/tests`). How to run: `zero_blink/README.md`, section "Unit tests".
+  Ref.: — · Done when: both suites run without hardware and pass. Not covered: `control.c`, `feedback.c`, `trace.c`, `imu.c`, `udp_sender.c` (threads, sockets, hardware).
+- [x] **E30 – IMU recording and visualisation tools (evaluation only)**
+  `control_stub.py --record` writes every `controller_input` to CSV; `plot_imu.py` plots a recording; `replay_imu.py` replays it as a racket moving in a 40 cm room (rest-based offset/bias calibration, zero-velocity updates). A visualisation for bring-up, not the Pi sensor fusion.
+  Ref.: — · Done when: a recording of a known motion (lift, 90° pitch about x) is shown with the correct direction.
+- [ ] **E31 – Decide where the static accelerometer offset and gyro bias are corrected**
+  The clone reads ≈ +0.6 m/s² on z and ≈ 0.07 rad/s on gyro y at rest (E01). Options: per-device calibration on the Pi (fits the installed `calibration_id`), or a firmware offset written to the MPU-6050 offset registers at boot. The Pi owns fusion; the controller must not silently change the transmitted values without a contract decision.
+  Ref.: E01, CN-IO-01/02 · Done when: the decision is documented and E01's acceptance criteria are met by the chosen path.
+
 ## F. Clean-up and pinning (S1 gate)
 
 - [ ] **E23 – Move nanopb to the pinned contract version**
@@ -152,4 +164,7 @@ E24 → E01 → E02 → E03 → E04 → E05 → E18 → E19 → E09 → E11 → 
 | E26 (part, run 4) | 2026-12-05 | as above; new tool `zero_blink/tools/silent_peer.py` (uncommitted) | 1 s expiry: no reset (boot session as run 3, UDP port 36637); peer accepts hello, association v1, resume, run_start, goes silent after 2 s with the connection open. The controller logs `No control frame for 1000 ms`, Ready → Connecting; the peer measures 1,051 ms from its last frame to the closed connection (window 1,000–1,150 ms) → PASS. While silent, 4 heartbeats and 603 inputs in total from the controller (unanswered → local timeouts). read+encode still max. 545 µs, 365 of 580 samples above 0.50 ms (E28). |
 | E26 (part, run 5) | 2026-12-05 | as above | Trace run after reset (controller held in reset, then collector and stub started): control plane normal (hello, association v1, resume, run_start, 10 clock exchanges, 41 heartbeats, run_stop; stub 2,001 inputs; CPU 41 → 48 °C after cold start). **Finding:** collector `runE26` accepted only the first batch (`link_up` before run_start) and rejected 594 batches as `foreign_run`: after run_start the firmware wrote the control-plane `run_id` into the trace batches, while the collector expects its own. Firmware changed: trace `run_id` stays empty (`trace.c`), `controller_input` still carries the `run_id` from run_start; run-scoped trace export → E20. Trace run to be repeated. |
 | E26 (run 6, completion) | 2026-12-05 | as above, `trace.c` with empty trace `run_id` (uncommitted) | Trace run after reset, `control_stub.py` without options, `trace_collector.py --check` (debug-units auditor); files `zero_blink/tools/traces/runE26.jsonl` and `runE26.collector.json`, collector run `run-20261205-213123`. Collector: 600 batches, 6,100 events, first sequence 0, no sequence/batch gaps, nothing rejected, no ring loss. Auditor: `valid_trace: true`, no errors; 2,000 transactions = 99 responses (49 hit, 50 miss) + 1,901 local timeouts + 0 drops, nothing pending at the end; `tr − t0` median 4.34 ms, p95 6.86 ms, p99 8.20 ms (target 30 ms, 0 exceedances); `t1 − t0` median 5.68 ms, p95 7.37 ms, p99 9.08 ms (target 40 ms, 0 exceedances), 0 suppressed cues. Stub without Pi processing → lower bound, not a T-01 result. |
+| E01 (part) | 2026-12-09 | `motion-tennis-controller` branch `eval/wl-dev-bringup` @ `21c6ff2` | ESP32 WL-DEV 1.0.0, MPU-6050 breakout on I²C GPIO4/5, real sensor data, `control_stub.py --record`: three 20 s recordings, 4,001–4,005 samples each, 0 missing, 0 saturated, interval median 5.00 ms, p99 5.09–5.17 ms, max. 6.12 ms. Rest: \|a\| median 10.39–10.40 m/s² lying flat; fitted offset z +0.585/+0.601 m/s²; gyro bias y 0.069–0.070 rad/s. Acceptance criteria not met yet (see E01, E31). |
+| E29 | 2026-12-09 | `eval/wl-dev-bringup` @ `2583c72` | `west twister -T zero_blink/tests/firmware -p native_sim`: 37 of 37 passed (pending 9, motion_codec 15, control_codec 13), no build warnings; `pytest zero_blink/tools/tests`: 21 passed. The tests found a too strong calibration damping in `replay_imu.py` (offset of a pose held 1 s 20 % too small), fixed. |
+| E30 | 2026-12-09 | `eval/wl-dev-bringup` @ `21c6ff2`, `2583c72` | Recording `imu-20261209-223654`: board lifted (≈ +11 cm shown), turned 90° about sensor x (head up), turned back and put down; replay shows the head up and the lift upwards after the axis (`--forward -y`) and offset calibration fixes. Synthetic regression tests in `tools/tests/test_replay_imu.py`. |
 | E28 (isolation, open) | 2026-12-05 | Firmware as E26 run 6 | Run A: fresh boot, 2 failed attempts before the stub → 8 of 2,000 samples above 0.50 ms (≈ once per second), max. 677 µs. Run B: same boot, 38 failed attempts over ≈ 2.5 min, then reconnect → 1,122 of 2,000 (56 %) from the first samples on. Run C: fresh boot with the stub already listening (0 failed attempts), then reconnect within 3.3 s (0 failed attempts) → 0 of 2,000 and 0 of 2,000, max. 456 µs. Result: failed `connect()` attempts cause the overrun, in proportion to their number and until a reset; the reconnect itself does not. Mechanism in the network stack still open. |

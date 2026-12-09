@@ -11,6 +11,9 @@ was compiled on a host, sent through the collector and accepted by the unchanged
 auditor. Wi-Fi, UDP delivery, the LED feedback, trace export and the real MPU-6050 have not yet been
 verified on the device.
 
+Everyday commands (Pi simulation, recording, replay, console, unit tests) are collected in
+[QUICKSTART.md](QUICKSTART.md).
+
 ## What the firmware does
 
 | Function | Source | Details |
