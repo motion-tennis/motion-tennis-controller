@@ -16,9 +16,7 @@
 // Dim white at boot: firmware running, outputs off, not connected yet.
 #define BOOT_LED_LEVEL 0x08
 
-static K_WORK_DELAYABLE_DEFINE(toggle_work, toggle_work_handler);
-
-static void button_pressed(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
+int main(void)
 {
 	printk("zero_blink running on %s\n", CONFIG_BOARD_TARGET);
 
