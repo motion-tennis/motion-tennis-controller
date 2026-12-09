@@ -392,6 +392,55 @@ python -m serial.tools.miniterm --exit-char 24 /dev/ttyACM0 115200   # quit with
 Under WSL the board must be attached with `usbipd attach --wsl --busid <BUSID> --auto-attach`
 in an administrator PowerShell before flashing.
 
+## Unit tests
+
+Two independent suites, both without hardware.
+
+**Firmware** (`tests/firmware/`, ztest on `native_sim`): `pending.c`, `motion_codec.c` and
+`control_codec.c` are compiled unchanged against test doubles for the ESP32 timer and the trace
+recorder (`tests/firmware/src/fakes.c`). Covered: transaction matching, inclusive expiry,
+late/duplicate/retired classification, table capacity; `controller_input` fields, wire limits and
+the `feedback_result` acceptance rules; accepted and rejected control bodies, canonical encoding and
+the controller's responses. Needs a host `gcc` with 32-bit support (`gcc-multilib`, on Fedora
+`glibc-devel.i686`); use `-p native_sim/native/64` otherwise.
+
+```sh
+# from the west workspace, venv active
+E=$HOME/zephyrproject/motion-tennis-controller/evaluation/esp32s3-zero
+west twister -T $E/zero_blink/tests/firmware -p native_sim -O build/twister-zero-blink
+# or build and run directly, with the full ztest output:
+west build -p -b native_sim $E/zero_blink/tests/firmware -d build/zero_blink_tests
+./build/zero_blink_tests/zephyr/zephyr.exe
+```
+
+**Python tools** (`tools/tests/`, pytest): recording round trip of `control_stub.py --record`
+into `plot_imu.load()`, the plot summary, and the orientation, calibration and position estimate
+of `replay_imu.py` on synthetic motions with known results (rest, 90° pitch about x, a 10 cm lift
+with the clone's accelerometer offset). The `control_stub.py` tests are skipped without
+`grpcio-tools`.
+
+```sh
+pip install pytest numpy matplotlib protobuf grpcio-tools
+python -m pytest evaluation/esp32s3-zero/zero_blink/tools/tests -v
+```
+
+## IMU recordings (`tools/plot_imu.py`, `tools/replay_imu.py`)
+
+`control_stub.py --record FILE.csv` writes every received `controller_input` (timestamps, specific
+force, angular velocity, saturation) to a CSV file; `tools/recordings/` is ignored by git.
+
+```sh
+python tools/control_stub.py --duration 20 --record tools/recordings/imu-$(date +%Y%m%d-%H%M%S).csv
+python tools/plot_imu.py tools/recordings/<file>.csv              # static PNG next to the CSV
+python tools/replay_imu.py tools/recordings/<file>.csv            # animated racket in a 40 cm room
+python tools/replay_imu.py tools/recordings/<file>.csv --save racket.mp4   # or .gif
+```
+
+`replay_imu.py` is a visualisation, not the project's sensor fusion (that belongs to the Pi
+physics). The racket head points along sensor `-y` (towards the ESP32 end of the breadboard; x is
+the pitch axis), changeable with `--forward`. Hold the board still for about a second at the start
+and briefly between moves: rest periods calibrate the accelerometer offset and stop position drift.
+
 ## Test receiver (`tools/udp_receiver.py`)
 
 A Python script that receives the `controller_input` messages on a PC, so the firmware can be tested
@@ -543,13 +592,15 @@ zero_blink/
 ├── CMakeLists.txt               # sources, nanopb generation, default overlay
 ├── prj.conf                     # Kconfig: LED, I2C/sensor, nanopb, Wi-Fi/networking
 ├── overlays/
-│   └── esp32s3_zero_esp32s3_procpu.overlay   # I2C0 + MPU-6050, Wi-Fi enabled
+│   ├── esp32s3_zero_esp32s3_procpu.overlay   # I2C0 + MPU-6050, Wi-Fi enabled
+│   └── esp32_wl_dev.overlay     # extra overlay for the ESP32 WL-DEV board (I2C on GPIO4/5)
 ├── proto/
 │   ├── motion.proto             # copy of documentation/spec/motion.proto
 │   ├── motion.options           # copy of documentation/scripts/contract/motion.options
 │   ├── reference-profile.json   # copy of documentation/spec/reference-profile.json (hash only)
 │   ├── trace.proto              # copy of documentation/spec/trace.proto
 │   └── trace.options            # copy of documentation/spec/trace.options
+├── tests/firmware/              # ztest suite for pending, motion_codec, control_codec (native_sim)
 ├── src/
 │   ├── main.c                   # boot LED, starts Wi-Fi and the control connection
 │   ├── control.c / control.h    # node state machine, TCP 41040 control connection
@@ -572,7 +623,10 @@ zero_blink/
     ├── silent_peer.py           # control-link expiry check (peer goes silent during a run)
     ├── udp_receiver.py          # test receiver with statistics and feedback sender
     ├── trace_collector.py       # trace collector, writes trace-v1 JSONL
-    └── plot_trace.py            # plots of trace-v1 runs
+    ├── plot_trace.py            # plots of trace-v1 runs
+    ├── plot_imu.py              # static plot of an IMU recording
+    ├── replay_imu.py            # IMU recording replayed as a moving racket
+    └── tests/                   # pytest suite of the tools
 ```
 
 The overlay is included automatically for this target by `CMakeLists.txt`;

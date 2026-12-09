@@ -25,7 +25,9 @@ belongs to the Pi physics):
   with linear drift removal per motion segment); segments longer than
   LONG_SEGMENT_S are additionally high-pass filtered. The position drifts back
   to the room centre only while the board rests and is softly limited to the
-  room. Expect shapes, not true distances.
+  room. Expect shapes, not true distances. A perfectly smooth move below
+  about 0.3 m/s² without any rotation cannot be told apart from rest and is
+  lost; a hand-held move always carries enough tremor and rotation.
 
 Requirements: pip install matplotlib numpy
 Usage:        python replay_imu.py RECORDING.csv [--speed 0.5] [--forward +y]
@@ -170,9 +172,10 @@ def calibrate(acc, gyr, t):
     gyro_bias = np.median(gyr[rest], axis=0)
     rest &= steady(acc, gyr - gyro_bias, rate)
     samples = acc[rest]
-    # Damped Gauss-Newton fit of |a - offset| = 1 g; the damping keeps axes
-    # that never pointed along gravity at a zero offset.
-    offset, damping = np.zeros(3), 50.0
+    # Damped Gauss-Newton fit of |a - offset| = 1 g; the small damping keeps
+    # axes that never pointed along gravity at a zero offset without pulling
+    # observed axes towards zero (a pose held for 1 s gives 200 samples).
+    offset, damping = np.zeros(3), 1.0
     for _ in range(30):
         d = samples - offset
         norm = np.linalg.norm(d, axis=1)
