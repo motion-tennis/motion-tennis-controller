@@ -50,6 +50,7 @@ zephyr_compile_definitions(
 target_sources(app PRIVATE
   src/main.c
   src/led.c
+  src/buzzer.c
   src/imu.c
   src/motion_codec.c
   src/pending.c

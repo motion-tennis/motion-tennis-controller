@@ -217,7 +217,7 @@ class Stub:
     # -- UDP ---------------------------------------------------------------
 
     def feedback(self, udp, addr, sample, *, committed=True, epoch=None, game=None,
-                 batch=None, event_index=0, outcome=None):
+                 batch=None, event_index=0, outcome=None, duration_ms=40):
         env = self.envelope(self.run_id)
         f = env.feedback_result
         f.transaction.CopyFrom(sample.transaction)
@@ -238,7 +238,7 @@ class Stub:
             f.cue.kind = self.pb.CUE_HIT if f.outcome == self.pb.HIT else self.pb.CUE_MISS
             f.cue.cue_id = batch
             f.cue.intensity = 1.0
-            f.cue.duration_ms = 40
+            f.cue.duration_ms = duration_ms
             f.cue.electrical_eligible = True
         else:
             f.outcome = outcome or self.pb.STALE_INPUT

@@ -2,10 +2,17 @@
 //
 // IMU acquisition thread: reads the MPU-6050 (or generates test data) at a fixed
 // rate and queues one sample per sampling boundary for the UDP sender.
+//
+// Sampling boundary (TODO E03): with the real sensor and an int-gpios entry in
+// the devicetree, every rising edge of the MPU-6050 data-ready interrupt is one
+// boundary and t0 is stamped first thing in the GPIO ISR. Without INT (or with
+// simulated data) a local k_timer gives the boundaries as before.
 
+#include <errno.h>
 #include <math.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/logging/log.h>
@@ -40,6 +47,29 @@ LOG_MODULE_REGISTER(imu, LOG_LEVEL_INF);
 // limit of 200 Hz sampling, at about 3 ms filter delay (MPU-6050 register map).
 #define IMU_DLPF_CFG 2
 
+// Sensor read: 1 = own 14-byte burst read converted in float, 0 = Zephyr
+// sensor API (sensor_sample_fetch / sensor_value). Can be overridden with
+// -DEXTRA_CFLAGS=-DIMU_DIRECT_BURST=0 for comparison runs.
+#ifndef IMU_DIRECT_BURST
+#define IMU_DIRECT_BURST 1
+#endif
+
+// Stage profile (wake-up, I2C, conversion, encoding) logged every N samples
+// of a run; 0 disables it. Logging runs in the IMU thread, so keep N large.
+#define IMU_PROFILE_SAMPLES 1000
+
+// Boundary source: 1 = data-ready interrupt on the INT pin, 0 = local timer.
+#if !IMU_USE_SIMULATED_DATA && DT_NODE_HAS_PROP(IMU_NODE, int_gpios)
+#define IMU_USE_DATA_READY 1
+#else
+#define IMU_USE_DATA_READY 0
+#endif
+
+// Without a data-ready edge for this long the INT line is reported as silent.
+#define IMU_EDGE_TIMEOUT_MS 50
+// An edge interval above 1.5 periods means edges were not seen by the ISR.
+#define IMU_PERIOD_US (USEC_PER_SEC / IMU_SAMPLE_RATE_HZ)
+
 // Pending capacity from the specification (16 entries = 80 ms at 200 Hz).
 #define IMU_QUEUE_LENGTH 16
 
@@ -64,9 +94,37 @@ void imu_get_stage_stats(struct imu_stage_stats *out)
 	*out = stage;
 	k_spin_unlock(&stage_lock, key);
 }
-K_TIMER_DEFINE(imu_timer, NULL, NULL);
-
 static atomic_t overloaded;
+
+// Durations of the last read, for the stage profile (IMU thread only; stay 0
+// with simulated data).
+static uint32_t last_i2c_us;
+static uint32_t last_convert_us;
+
+// Stage profile: sums and maxima of wake-up (t0 -> thread), I2C transfer,
+// conversion and encoding over IMU_PROFILE_SAMPLES samples.
+struct stage_profile {
+	uint32_t n;
+	uint64_t sum[4];
+	uint32_t max[4];
+};
+
+static void profile_add(struct stage_profile *p, const uint32_t us[4])
+{
+	p->n++;
+	for (int i = 0; i < 4; i++) {
+		p->sum[i] += us[i];
+		p->max[i] = MAX(p->max[i], us[i]);
+	}
+	if (IMU_PROFILE_SAMPLES > 0 && p->n >= IMU_PROFILE_SAMPLES) {
+		LOG_INF("Profile %u samples (avg/max us): wake %llu/%u, i2c %llu/%u, "
+			"convert %llu/%u, encode %llu/%u (%s)", p->n,
+			p->sum[0] / p->n, p->max[0], p->sum[1] / p->n, p->max[1],
+			p->sum[2] / p->n, p->max[2], p->sum[3] / p->n, p->max[3],
+			IMU_DIRECT_BURST ? "direct burst" : "sensor API");
+		*p = (struct stage_profile){ 0 };
+	}
+}
 
 uint32_t imu_overloaded_count(void)
 {
@@ -120,17 +178,43 @@ static const struct i2c_dt_spec imu_i2c = I2C_DT_SPEC_GET(IMU_NODE);
 #define REG_CONFIG       0x1A
 #define REG_GYRO_CONFIG  0x1B
 #define REG_ACCEL_CONFIG 0x1C
+#define REG_INT_PIN_CFG  0x37
+#define REG_INT_ENABLE   0x38
 #define REG_WHO_AM_I     0x75
 #define FS_SEL_MASK      0x18
 #define DLPF_CFG_MASK    0x07
 
+#define REG_DATA_START   0x3B // ACCEL_XOUT_H; 14 bytes up to GYRO_ZOUT_L
+
 static int read_sample(struct imu_sample *s)
 {
+	s->capture_us = app_now_us();
+#if IMU_DIRECT_BURST
+	// One burst over accel, temperature and gyro, converted in float (the
+	// ESP32-S3 has a single-precision FPU only; sensor_value and double are
+	// software arithmetic).
+	uint8_t buf[14];
+	int rc = i2c_burst_read_dt(&imu_i2c, REG_DATA_START, buf, sizeof(buf));
+	uint64_t t_i2c = app_now_us();
+
+	if (rc != 0) {
+		return rc;
+	}
+	static const float accel_lsb = IMU_ACCEL_FULL_SCALE_M_S2 / 32768.0f;
+	static const float gyro_lsb = IMU_GYRO_FULL_SCALE_RAD_S / 32768.0f;
+
+	for (int i = 0; i < 3; i++) {
+		int16_t a = (int16_t)((buf[2 * i] << 8) | buf[2 * i + 1]);
+		int16_t g = (int16_t)((buf[8 + 2 * i] << 8) | buf[8 + 2 * i + 1]);
+
+		s->accel_m_s2[i] = a * accel_lsb;
+		s->gyro_rad_s[i] = g * gyro_lsb;
+	}
+#else
 	struct sensor_value accel[3];
 	struct sensor_value gyro[3];
-
-	s->capture_us = app_now_us();
 	int rc = sensor_sample_fetch(imu);
+	uint64_t t_i2c = app_now_us();
 
 	if (rc != 0) {
 		return rc;
@@ -141,6 +225,9 @@ static int read_sample(struct imu_sample *s)
 		s->accel_m_s2[i] = (float)sensor_value_to_double(&accel[i]);
 		s->gyro_rad_s[i] = (float)sensor_value_to_double(&gyro[i]);
 	}
+#endif
+	last_i2c_us = (uint32_t)(t_i2c - s->capture_us);
+	last_convert_us = (uint32_t)(app_now_us() - t_i2c);
 	s->simulated = false;
 	return 0;
 }
@@ -213,6 +300,70 @@ static bool imu_configure(void)
 	return ok;
 }
 
+#if IMU_USE_DATA_READY
+
+// INT_PIN_CFG 0x00: active high, push-pull, 50 us pulse per new sample (not
+// latched, so a missed edge never leaves the line stuck). INT_ENABLE bit 0:
+// DATA_RDY_EN, set once all sensor registers hold the new sample.
+#define INT_PIN_CFG_VALUE   0x00
+#define INT_ENABLE_DATA_RDY 0x01
+
+static const struct gpio_dt_spec imu_int = GPIO_DT_SPEC_GET(IMU_NODE, int_gpios);
+static struct gpio_callback imu_int_cb;
+static K_SEM_DEFINE(edge_sem, 0, K_SEM_MAX_LIMIT);
+static struct k_spinlock edge_lock;
+static uint32_t edge_count; // edges seen by the ISR since boot
+static uint64_t edge_t0_us; // time of the newest edge
+
+static void imu_int_isr(const struct device *port, struct gpio_callback *cb, uint32_t pins)
+{
+	ARG_UNUSED(port);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+
+	// t0 first: the sampling boundary on the local clock.
+	uint64_t now = app_now_us();
+	k_spinlock_key_t key = k_spin_lock(&edge_lock);
+
+	edge_count++;
+	edge_t0_us = now;
+	k_spin_unlock(&edge_lock, key);
+	k_sem_give(&edge_sem);
+}
+
+static bool imu_int_init(void)
+{
+	uint8_t pin_cfg, enable;
+
+	if (!gpio_is_ready_dt(&imu_int) || gpio_pin_configure_dt(&imu_int, GPIO_INPUT) != 0 ||
+	    gpio_pin_interrupt_configure_dt(&imu_int, GPIO_INT_EDGE_TO_ACTIVE) != 0) {
+		LOG_ERR("INT GPIO %s pin %u not usable", imu_int.port->name, imu_int.pin);
+		return false;
+	}
+	gpio_init_callback(&imu_int_cb, imu_int_isr, BIT(imu_int.pin));
+	if (gpio_add_callback_dt(&imu_int, &imu_int_cb) != 0) {
+		LOG_ERR("INT callback registration failed");
+		return false;
+	}
+	if (i2c_reg_write_byte_dt(&imu_i2c, REG_INT_PIN_CFG, INT_PIN_CFG_VALUE) != 0 ||
+	    i2c_reg_write_byte_dt(&imu_i2c, REG_INT_ENABLE, INT_ENABLE_DATA_RDY) != 0 ||
+	    i2c_reg_read_byte_dt(&imu_i2c, REG_INT_PIN_CFG, &pin_cfg) != 0 ||
+	    i2c_reg_read_byte_dt(&imu_i2c, REG_INT_ENABLE, &enable) != 0) {
+		LOG_ERR("IMU interrupt register access failed");
+		return false;
+	}
+	LOG_INF("IMU INT readback: INT_PIN_CFG=0x%02x INT_ENABLE=0x%02x -> data-ready edges on "
+		"%s pin %u", pin_cfg, enable, imu_int.port->name, imu_int.pin);
+	if (pin_cfg != INT_PIN_CFG_VALUE || enable != INT_ENABLE_DATA_RDY) {
+		LOG_ERR("IMU interrupt readback differs (want 0x%02x/0x%02x)", INT_PIN_CFG_VALUE,
+			INT_ENABLE_DATA_RDY);
+		return false;
+	}
+	return true;
+}
+
+#endif // IMU_USE_DATA_READY
+
 static bool imu_init(void)
 {
 	if (!device_is_ready(imu)) {
@@ -223,11 +374,67 @@ static bool imu_init(void)
 		LOG_ERR("IMU configuration not verified, acquisition stopped");
 		return false;
 	}
+#if IMU_USE_DATA_READY
+	if (!imu_int_init()) {
+		LOG_ERR("IMU data-ready interrupt not set up, acquisition stopped");
+		return false;
+	}
+#endif
 	LOG_INF("Using %s", imu->name);
 	return true;
 }
 
 #endif // IMU_USE_SIMULATED_DATA
+
+#if IMU_USE_DATA_READY
+
+// Waits for the next data-ready edge. *boundaries is the number of edges since
+// the previous call (more than 1: the thread fell behind and missed them; 0: a
+// surplus semaphore count, nothing new) and *t0_us the ISR time of the newest.
+// Returns -EAGAIN if no edge arrived within IMU_EDGE_TIMEOUT_MS.
+static int wait_boundary(uint32_t *boundaries, uint64_t *t0_us)
+{
+	static uint32_t edges_taken;
+
+	if (k_sem_take(&edge_sem, K_MSEC(IMU_EDGE_TIMEOUT_MS)) != 0) {
+		return -EAGAIN;
+	}
+	k_spinlock_key_t key = k_spin_lock(&edge_lock);
+
+	*boundaries = edge_count - edges_taken;
+	edges_taken = edge_count;
+	*t0_us = edge_t0_us;
+	k_spin_unlock(&edge_lock, key);
+	return 0;
+}
+
+static void start_boundaries(void)
+{
+	LOG_INF("Sampling boundary: MPU-6050 data-ready INT (%d Hz), "
+		"transactions only during a run", IMU_SAMPLE_RATE_HZ);
+}
+
+#else // timer boundaries
+
+K_TIMER_DEFINE(imu_timer, NULL, NULL);
+
+// Blocks until the next timer boundary; *boundaries > 1 means boundaries were
+// missed. t0 is stamped by the trace when the transaction starts.
+static int wait_boundary(uint32_t *boundaries, uint64_t *t0_us)
+{
+	*boundaries = k_timer_status_sync(&imu_timer);
+	*t0_us = 0;
+	return 0;
+}
+
+static void start_boundaries(void)
+{
+	LOG_INF("Sampling clock %d Hz (k_timer), transactions only during a run",
+		IMU_SAMPLE_RATE_HZ);
+	k_timer_start(&imu_timer, K_USEC(IMU_PERIOD_US), K_USEC(IMU_PERIOD_US));
+}
+
+#endif // IMU_USE_DATA_READY
 
 static void imu_thread(void *p1, void *p2, void *p3)
 {
@@ -238,25 +445,57 @@ static void imu_thread(void *p1, void *p2, void *p3)
 	uint64_t sample_id = 0;
 	uint32_t missed = 0;
 	uint32_t errors = 0;
+	uint32_t silent = 0;       // edge timeouts during a run
+	uint32_t edge_gaps = 0;    // edges the ISR never saw (interval > 1.5 periods)
+	uint64_t last_edge_us = 0;
+	struct stage_profile profile = { 0 };
 
 	if (!imu_init()) {
 		return;
 	}
 
 	// Measurement transactions start only during a run (run_start in Ready,
-	// docs/controller.md). The timer runs from boot; boundaries outside a run
-	// start no transaction and are not missed boundaries.
-	LOG_INF("Sampling clock %d Hz, transactions only during a run", IMU_SAMPLE_RATE_HZ);
-
-	k_timer_start(&imu_timer, K_USEC(USEC_PER_SEC / IMU_SAMPLE_RATE_HZ),
-		      K_USEC(USEC_PER_SEC / IMU_SAMPLE_RATE_HZ));
+	// docs/controller.md). Boundaries arrive from boot; boundaries outside a
+	// run start no transaction and are not missed boundaries.
+	start_boundaries();
 
 	while (true) {
-		// Blocks until the next sampling boundary; > 1 means boundaries were missed.
-		uint32_t expired = k_timer_status_sync(&imu_timer);
+		uint32_t expired;
+		uint64_t edge_us;
 		struct imu_sample s = { 0 };
-
 		struct control_binding binding;
+
+		if (wait_boundary(&expired, &edge_us) != 0) {
+			// Only reported during a run; between runs the sensor keeps running.
+			if (control_sample_context(&binding, s.run_id)) {
+				silent++;
+				if (silent % 20 == 1) { // at most once per second
+					LOG_WRN("No data-ready edge for %d ms (total %u), check the "
+						"INT line", IMU_EDGE_TIMEOUT_MS, silent);
+				}
+			}
+			last_edge_us = 0;
+			continue;
+		}
+		if (expired == 0) {
+			continue; // surplus semaphore count, the edge was already taken
+		}
+		if (edge_us != 0) {
+			// Edges lost before the ISR (e.g. interrupts blocked for a whole
+			// period) are counted only; no transaction is invented for them.
+			if (last_edge_us != 0 && edge_us - last_edge_us > 3 * IMU_PERIOD_US / 2) {
+				int64_t periods = (int64_t)((edge_us - last_edge_us + IMU_PERIOD_US / 2) /
+							    IMU_PERIOD_US);
+				int64_t lost = periods - (int64_t)expired;
+
+				if (lost > 0) {
+					edge_gaps += (uint32_t)lost;
+					LOG_WRN("Data-ready interval %llu us: %lld edge(s) not seen (total %u)",
+						edge_us - last_edge_us, lost, edge_gaps);
+				}
+			}
+			last_edge_us = edge_us;
+		}
 
 		if (!control_sample_context(&binding, s.run_id)) {
 			continue; // no active run: boundaries are not generated, not missed
@@ -277,9 +516,10 @@ static void imu_thread(void *p1, void *p2, void *p3)
 			LOG_WRN("Missed %u sampling boundaries (total %u)", expired - 1, missed);
 		}
 
-		// t0 is the recorded start time of the transaction.
+		// t0 is the recorded start time of the transaction: the ISR time of
+		// the data-ready edge, or now for timer boundaries.
 		s.sample_id = ++sample_id;
-		s.t0_us = trace_start(s.sample_id, s.sample_id);
+		s.t0_us = trace_start_at(s.sample_id, s.sample_id, edge_us);
 		tp_set(TP_ENCODE, true);
 
 		int rc = read_sample(&s);
@@ -297,13 +537,22 @@ static void imu_thread(void *p1, void *p2, void *p3)
 		// "read and encode" (budget 0.50 ms) does not include waiting for the
 		// lower-priority sender thread.
 		size_t len = 0;
+		uint64_t encode_start_us = app_now_us();
 
 		pkt.sample = s;
 		rc = motion_encode_controller_input(&s, pkt.buf, sizeof(pkt.buf), &len,
 						    &pkt.message_seq);
 		tp_set(TP_ENCODE, false); // end of the read and encode window
 
-		uint32_t re_us = (uint32_t)(app_now_us() - s.t0_us);
+		uint64_t encode_end_us = app_now_us();
+		uint32_t re_us = (uint32_t)(encode_end_us - s.t0_us);
+		// Wake-up: t0 (ISR) until the read starts, including trace_start.
+		const uint32_t parts[4] = {
+			(uint32_t)(s.capture_us - s.t0_us), last_i2c_us, last_convert_us,
+			(uint32_t)(encode_end_us - encode_start_us),
+		};
+
+		profile_add(&profile, parts);
 		k_spinlock_key_t key = k_spin_lock(&stage_lock);
 
 		stage.count++;

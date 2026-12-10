@@ -7,7 +7,8 @@
 // Receiver thread: recvfrom -> decode -> association checks (sender endpoint and
 //                  session, game session, writer epoch, event identity, node
 //                  state) -> pending match (transaction and binding) -> cue queue.
-// Output thread:   cue queue -> expiry and binding check -> LED (t1).
+// Output thread:   cue queue -> expiry and binding check -> LED and, if
+//                  configured, the buzzer standing in for the motor (t1).
 
 #include <errno.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 
 #include "app_time.h"
 #include "app_config.h"
+#include "buzzer.h"
 #include "control.h"
 #include "feedback.h"
 #include "led.h"
@@ -517,19 +519,24 @@ static void output_thread(void *p1, void *p2, void *p3)
 
 		// Evaluation output: the colour stays until the next cue.
 		// HIT green, MISS blue, FAULT red (fixed level, motor would stay off).
+		// The optional buzzer stands in for the motor: a tone for the (clamped)
+		// cue duration, a higher tone for HIT, none for FAULT (motor stays off).
 		switch (c.kind) {
 		case MOTION_CUE_HIT:
 			led_set(0, MAX(level, 1), 0);
+			(void)buzzer_start(BUZZER_HIT_HZ, c.duration_ms);
 			break;
 		case MOTION_CUE_MISS:
 			led_set(0, 0, MAX(level, 1));
+			(void)buzzer_start(BUZZER_MISS_HZ, c.duration_ms);
 			break;
 		default:
 			led_set(LED_MAX_LEVEL / 2, 0, 0);
 			break;
 		}
-		// t1: the LED update has been written. For the motor, t1 must be the
-		// measured drive onset, not the command (docs/controller.md).
+		// t1: the LED update and the buzzer start have been written. For the
+		// motor, t1 must be the measured drive onset, not the command
+		// (docs/controller.md); the trace still reports the LED as output.
 		uint64_t t1_us = app_now_us();
 
 		tp_pulse(TP_T1);

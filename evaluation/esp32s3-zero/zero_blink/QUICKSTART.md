@@ -34,6 +34,38 @@ briefly between moves; the replay uses these rest periods for calibration. At th
 ~/zephyrproject/.venv/bin/python ~/dev/hgb/drs/motion-tennis-controller/evaluation/esp32s3-zero/zero_blink/tools/control_stub.py --duration 20 --record ~/dev/hgb/drs/motion-tennis-controller/evaluation/esp32s3-zero/zero_blink/tools/recordings/imu-$(date +%Y%m%d-%H%M%S).csv
 ```
 
+## Live view with manual HIT/MISS cues
+
+`live_imu.py` plays the Pi side like `control_stub.py`, but shows the racket orientation and the last
+5 s of sensor data in real time and sends a cue only on a key press: **space** = HIT, **m** = MISS,
+**c** = recalibrate (hold the board still), **q** = quit. The plot window needs the keyboard focus.
+Start it any time (it waits for the controller's next connection, also after a reset); the first
+second after the stream starts calibrates the gyro bias, so keep the board still. The run does not
+stop on its own.
+
+The status shows each cue's fate from the controller trace (`applied` with `t1-t0`, or `late`,
+`cue_expired`, …); a discarded cue is sent again on a newer fresh sample (`--retries`, default 2).
+If many cues are `late` or `not sent`, the PC receives the samples in bursts: on a laptop running
+on battery disable the Wi-Fi power saving or use mains power (see README, Troubleshooting).
+
+```bash
+~/zephyrproject/.venv/bin/python tools/live_imu.py
+```
+
+## Buzzer as motor stand-in
+
+Passive 3.3 V buzzer: + to GPIO38 (WL-DEV header IO38), − to GND. HIT cues play 2.7 kHz, MISS cues
+1.2 kHz for the cue duration (at most 50 ms). A piezo buzzer can be connected directly; a magnetic
+(coil) buzzer needs a transistor and a flyback diode. Build for the WL-DEV board with both overlays
+and the Kconfig fragment:
+
+```bash
+west build -p -b esp32s3_zero/esp32s3/procpu $E/zero_blink -d build/zero_blink_buzzer -- -DBOARD_ROOT=$E/board "-DEXTRA_DTC_OVERLAY_FILE=$E/zero_blink/overlays/esp32_wl_dev.overlay;$E/zero_blink/overlays/buzzer_gpio38.overlay" -DEXTRA_CONF_FILE=$E/zero_blink/overlays/buzzer.conf
+west flash -d build/zero_blink_buzzer
+```
+
+The console shows `Buzzer on ledc@60019000 channel 0 …` after a reset.
+
 ## Visualise a recording (animation plus data)
 
 Opens a window with the racket moving in a 40 cm room and the sensor data with a moving time cursor.
@@ -68,9 +100,11 @@ west build -p -b esp32s3_zero/esp32s3/procpu $E/zero_blink -d build/zero_blink -
 west flash -d build/zero_blink
 ```
 
-1. **Register readback (E01, E02):** after a reset the console shows one `IMU readback:` line with
-   `WHO_AM_I`, `SMPLRT_DIV=4`, `DLPF_CFG=2`, the ranges and `sensor rate 200 Hz`. An `<err>` line
-   means the configuration was not verified and no samples are sent.
+1. **Register readback (E01, E02, E03):** after a reset the console shows one `IMU readback:` line with
+   `WHO_AM_I`, `SMPLRT_DIV=4`, `DLPF_CFG=2`, the ranges and `sensor rate 200 Hz`, then
+   `IMU INT readback: INT_PIN_CFG=0x00 INT_ENABLE=0x01` and `Sampling boundary: MPU-6050 data-ready
+   INT`. An `<err>` line means the configuration was not verified and no samples are sent;
+   `No data-ready edge for 50 ms` during a run means the INT line (IO41 on WL-DEV) is not connected.
 2. **Static six-pose test (E01):** record (see above) and hold the board still for at least 3 s in
    each of six poses: lying flat face up and face down, and on each of its four edges. Move it
    between the poses. Then:

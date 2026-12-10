@@ -19,16 +19,17 @@ Everyday commands (Pi simulation, recording, replay, console, unit tests) are co
 | Function | Source | Details |
 | --- | --- | --- |
 | Status / feedback LED | `src/main.c`, `src/control.c`, `src/led.c` | The onboard WS2812 RGB LED (GPIO21) is dim white after boot, then shows the node state (see [Control plane](#control-plane-tcp-41040)) and the last received cue (see [Return path](#return-path-feedback_result)) |
-| IMU acquisition | `src/imu.c` | A thread with the highest application priority reads one sample per sampling boundary from an MPU-6050 over I²C, or generates test data; transactions start only during a run (`run_start` … `run_stop`) |
+| IMU acquisition | `src/imu.c` | A thread with the highest application priority reads one sample per sampling boundary from an MPU-6050 over I²C, or generates test data; transactions start only during a run (`run_start` … `run_stop`). With the real sensor and `int-gpios` in the devicetree each rising edge of the MPU-6050 data-ready interrupt is one sampling boundary and `t0` is stamped in the GPIO ISR (TODO E03); otherwise (simulated data, no INT) a 200 Hz `k_timer` gives the boundaries |
 | Protobuf encoding | `src/imu.c`, `src/motion_codec.c` | The IMU thread encodes every sample right after reading it into one `motion.v03.Envelope { controller_input }` (`proto/motion.proto`), nanopb, 133 bytes, and queues the finished datagram, so the M3 stage "read and encode" does not wait for the sender thread |
 | UDP sending | `src/udp_sender.c` | A second thread takes the encoded datagrams, registers each as a pending transaction with its association/calibration and sends it once from a local port chosen at boot (announced in `hello`) to the receiver (UDP port 41000) |
 | Return path | `src/feedback.c`, `src/pending.c` | Receives `feedback_result` on that port, validates it against the control association, matches it to the pending transaction (16 entries, 50 ms expiry) and shows eligible cues on the LED |
+| Buzzer (optional) | `src/buzzer.c`, `overlays/buzzer_gpio38.overlay`, `overlays/buzzer.conf` | Evaluation stand-in for the vibration motor: a passive buzzer on GPIO38 (LEDC PWM) plays 2.7 kHz for HIT and 1.2 kHz for MISS cues for the cue duration (at most 50 ms); without the overlay nothing changes. A piezo buzzer can be driven directly, a magnetic one needs a transistor and a flyback diode |
 | Transaction accounting and trace export | `src/trace.c` | Records every transaction's start and exactly one terminal outcome plus send, cue, discard and link events in a 1,024-record ring; a low-priority thread exports them as `motion.trace.v1.TraceBatch` to UDP 41030 |
 | Control plane | `src/control.c`, `src/control_codec.c`, `src/health.c` | TCP connection to the Pi physics control port 41040: `hello`/`hello_result`, Pi-initiated clock exchange, association installation, `pause`/`resume`/`run_start`/`run_stop`, heartbeat every 250 ms with node state, CPU temperature and Wi-Fi RSSI, link expiry after 1 s |
 | Wi-Fi station | `src/wifi.c` | WPA2-PSK, IPv4 via DHCP, power save disabled, automatic reconnect after 5 s |
 
 ```text
-k_timer ──> IMU thread + nanopb ──> queue (16) ──> sender thread ────────> UDP :port → :41000 ──> receiver
+INT ISR ──> IMU thread + nanopb ──> queue (16) ──> sender thread ────────> UDP :port → :41000 ──> receiver
             (MPU-6050 or simulated)            │             Envelope{controller_input}          │
                                                └─> pending table (16, 50 ms expiry)              │
                                                          ▲                                       │
@@ -60,7 +61,7 @@ CUE HIT id=1 req=12 intensity=0.70 duration=30 ms | tr-t0=4.3 ms t1-t0=4.6 ms
 | `tx start resp timeout drop open` | transaction balance: every started transaction ends as exactly one response, local timeout or input drop; `open` are still pending (start = resp + timeout + drop + open) |
 | `disc late dup unk inv rej ret` | discarded responses: after the expiry / repeated / without a matching transaction / invalid (undecodable, wrong session or controller, inconsistent `committed`) / rejected by the association checks (sender endpoint or session, game session, writer epoch, event identity, node not Ready) / sent under a retired association |
 | `trace ring lost batches` | records waiting in the trace ring / records lost because the ring was full / trace datagrams sent |
-| `read+encode max over` | M3 stage "read and encode" measured in the IMU thread (`t0` to end of encoding): maximum in µs and number of samples above the 0.50 ms budget / all samples since boot |
+| `read+encode max over` | M3 stage "read and encode" measured in the IMU thread (`t0` to end of encoding): maximum in µs and number of samples above the 0.50 ms budget / all samples since boot. A separate `<inf> imu: Profile …` line every 1,000 samples splits it into `wake` (`t0` in the ISR to the read), `i2c`, `convert` and `encode` (TODO E05) |
 | `CUE …` line | a cue was shown: kind, cue ID, transaction, requested intensity and duration, `tr - t0` and `t1 - t0` |
 
 ### Message content
@@ -322,9 +323,11 @@ python <path>\zero_blink\tools\plot_trace.py run-10hz.jsonl run-200hz.jsonl --sh
 | | `APP_TRANSACTION_EXPIRY_US` – local expiry after `t0` (reference profile) | `50000` |
 | | `APP_TRACE_COLLECTOR_IPV4`, `APP_TRACE_COLLECTOR_PORT` – trace collector | receiver address, `41030` |
 | `src/trace.c` | `TRACE_RING_CAPACITY`, `TRACE_EXPORT_DELAY_MS` | `1024`, `10` |
-| `src/imu.c` | `IMU_SAMPLE_RATE_HZ` – 200 per specification, 10 for readable console tests | `10` |
+| `src/imu.c` | `IMU_SAMPLE_RATE_HZ` – 200 per specification, 10 for readable console tests | `200` |
 | | `IMU_USE_SIMULATED_DATA` – `1` generated data, `0` MPU-6050 | `0` |
 | | `IMU_DLPF_CFG` – MPU-6050 low-pass filter written at boot (`2`: ≈ 94/98 Hz, 1 kHz base rate) | `2` |
+| | `IMU_DIRECT_BURST` – `1` own 14-byte burst read (0x3B–0x48) converted in `float`, `0` Zephyr sensor API (`sensor_sample_fetch`, `sensor_value`/`double`); override for comparison runs with `-DEXTRA_CFLAGS=-DIMU_DIRECT_BURST=0` | `1` |
+| | `IMU_PROFILE_SAMPLES` – log a stage profile (`wake`, `i2c`, `convert`, `encode`, avg/max µs) every N samples of a run; `0` off | `1000` |
 | `src/udp_sender.c` | `SENDER_PRINT_DIVIDER` – console line every N samples (e.g. 20 at 200 Hz) | `1` |
 | overlay | I²C0 pins, MPU-6050 ranges (±16 g, ±2000 °/s), `smplrt-div = 4` (1 kHz / 5 = 200 Hz with the DLPF), `&wifi` and `&coretemp` enabled | |
 
@@ -581,7 +584,7 @@ python -c "import grpc_tools, google.protobuf; print(google.protobuf.__version__
 | GND | GND |
 | SDA | GPIO1 |
 | SCL | GPIO2 |
-| INT | GPIO4 (not used yet, needed for data-ready mode) |
+| INT | GPIO4 (data-ready edge = sampling boundary; required with the real sensor) |
 | AD0 | open or GND → address 0x68 |
 | XDA, XCL | not connected |
 
@@ -685,3 +688,8 @@ The overlay is included automatically for this target by `CMakeLists.txt`;
 | Stub: `hello … REJECTED` | Schema or profile bytes differ between firmware and stub (often CRLF line endings); both must use identical `proto/` files |
 | `rej` increases | `feedback_result` from another endpoint, session, game session or writer epoch, or while not Ready (paused) |
 | Status line garbled in the receiver | Terminal without ANSI support: use Windows Terminal or `--no-status-line` |
+| Many cues give no LED/buzzer output, controller console shows `late response after … us` (`disc late` rises), recordings show samples arriving in bursts (`rx_us` gaps of 100–500 ms) | The answer is computed for a sample that reached the PC long after its `t0`, so it arrives after the 50 ms expiry and is correctly discarded. Seen 2026-12-10 over a phone hotspot with the laptop on battery (Windows "Wireless Adapter Settings → Power Saving Mode" = Medium Power Saving on DC; Maximum Performance on AC): the PC's Wi-Fi sleeps and the AP delivers buffered datagrams in bursts. Fix the link (mains power, or `powercfg /setdcvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a 0` then `powercfg /setactive SCHEME_CURRENT`; a real AP instead of a phone hotspot). `tools/live_imu.py` answers only fresh samples (`--fresh-ms`) and reports each cue's fate from the trace; measurements with `control_stub.py` stay affected |
+| `cue_duplicate` / `Cue … already applied` right after a reconnect without reset | The firmware keeps its last 8 applied cue IDs across control sessions; a stub that starts its cue IDs at 1 again is suppressed (TODO E33). `live_imu.py` starts at a time-based ID; with `control_stub.py` reset the controller between runs |
+| `No data-ready edge for 50 ms` during a run | INT line not connected or wrong pin (WL-DEV: IO41, ESP32-S3-Zero: GPIO4); the data-ready edge is the sampling boundary (TODO E03) |
+| Live view: link ends right after `run_start`, `no control frame … for 1 s` | The tool accepted a connection from the controller's previous boot and the controller was reset afterwards; `live_imu.py` waits for the next connection by itself, `control_stub.py` must be restarted |
+| `ModuleNotFoundError: matplotlib` for `plot_*.py`, `replay_imu.py`, `live_imu.py` | `pip install matplotlib numpy` in the Python that runs the tool (workspace venv or Windows Python) |

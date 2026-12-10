@@ -196,10 +196,16 @@ void trace_transaction(enum trace_type type, uint64_t request_seq)
 
 uint64_t trace_start(uint64_t request_seq, uint64_t sample_id)
 {
+	return trace_start_at(request_seq, sample_id, 0);
+}
+
+uint64_t trace_start_at(uint64_t request_seq, uint64_t sample_id, uint64_t mono_us)
+{
 	struct trace_record rec = {
 		.type = TRACE_TRANSACTION_START,
 		.request_seq = request_seq,
 		.value = sample_id,
+		.mono_us = mono_us,
 	};
 
 	return trace_record(&rec);

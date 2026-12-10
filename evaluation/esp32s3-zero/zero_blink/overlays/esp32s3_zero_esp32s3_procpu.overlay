@@ -6,7 +6,7 @@
  * MPU-6050 on I2C0:
  *   SDA  -> GPIO1
  *   SCL  -> GPIO2
- *   INT  -> GPIO4 (data-ready, only used once a trigger mode is enabled)
+ *   INT  -> GPIO4 (data-ready edge = sampling boundary, src/imu.c; required)
  *   AD0  -> open or GND (address 0x68)
  *   VCC  -> 3V3, GND -> GND
  */

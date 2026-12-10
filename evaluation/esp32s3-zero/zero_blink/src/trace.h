@@ -104,10 +104,13 @@ uint64_t trace_order_time(uint64_t mono_us);
 bool trace_record_response(struct trace_record *rec, uint64_t t0_us, uint64_t expiry_us,
 			   uint64_t *tr_us);
 
-// Convenience wrappers; all record the current time.
+// Convenience wrappers; all record the current time unless a time is given.
 void trace_transaction(enum trace_type type, uint64_t request_seq);
 // Returns the recorded start time, used as the transaction's t0.
 uint64_t trace_start(uint64_t request_seq, uint64_t sample_id);
+// Same with an earlier boundary time (e.g. stamped in the data-ready ISR);
+// raised to the last recorded time like any other record, 0 means now.
+uint64_t trace_start_at(uint64_t request_seq, uint64_t sample_id, uint64_t mono_us);
 void trace_drop(uint64_t request_seq, enum trace_reason reason);
 
 void trace_get_stats(struct trace_stats *stats);

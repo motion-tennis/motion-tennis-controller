@@ -8,6 +8,7 @@
 
 #include <zephyr/kernel.h>
 
+#include "buzzer.h"
 #include "control.h"
 #include "led.h"
 #include "wifi.h"
@@ -23,6 +24,7 @@ int main(void)
 	if (led_init()) {
 		led_set(BOOT_LED_LEVEL, BOOT_LED_LEVEL, BOOT_LED_LEVEL);
 	}
+	buzzer_init(); // optional, only with overlays/buzzer_gpio38.overlay
 	tp_init();
 	wifi_start();
 	control_start();

@@ -12,7 +12,7 @@
  * 5, i.e. GPIO4 and GPIO5):
  *   SCL  -> HEADER 1 (GPIO4)
  *   SDA  -> HEADER 2 (GPIO5)
- *   INT  -> HEADER IO41 (data-ready, only used once a trigger mode is enabled;
+ *   INT  -> HEADER IO41 (data-ready edge = sampling boundary, src/imu.c;
  *          GPIO4 of the default overlay is SCL on this board)
  *   AD0  -> open or GND (address 0x68)
  *   VCC  -> 3V3, GND -> GND

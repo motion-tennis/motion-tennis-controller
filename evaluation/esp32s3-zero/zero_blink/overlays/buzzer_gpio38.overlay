@@ -1,0 +1,57 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Optional extra overlay: passive 3.3 V buzzer on GPIO38 as an evaluation
+ * stand-in for the vibration motor (src/buzzer.c). HIT and MISS cues play a
+ * short tone for the cue duration. Apply after the board overlay, e.g. on the
+ * ESP32 WL-DEV board:
+ *
+ *   -DEXTRA_DTC_OVERLAY_FILE="<zero_blink>/overlays/esp32_wl_dev.overlay;<zero_blink>/overlays/buzzer_gpio38.overlay"
+ *   -DEXTRA_CONF_FILE=<zero_blink>/overlays/buzzer.conf
+ *
+ * Wiring: buzzer + -> GPIO38 (WL-DEV header IO38), buzzer - -> GND.
+ * A piezo buzzer can be driven directly. A magnetic (coil) buzzer draws more
+ * than a GPIO may supply (ESP32-S3: 40 mA absolute maximum); drive it through
+ * an NPN transistor or N-MOSFET with a flyback diode across the coil.
+ */
+
+#include <zephyr/dt-bindings/pinctrl/esp32s3-pinctrl.h>
+#include <zephyr/dt-bindings/pwm/pwm.h>
+
+/ {
+	aliases {
+		buzzer0 = &buzzer;
+	};
+
+	buzzers {
+		compatible = "pwm-leds";
+
+		buzzer: buzzer_gpio38 {
+			label = "Passive buzzer";
+			/* Default period 2.7 kHz; src/buzzer.c sets the tone per cue. */
+			pwms = <&ledc0 0 PWM_HZ(2700) PWM_POLARITY_NORMAL>;
+		};
+	};
+};
+
+&pinctrl {
+	ledc0_default: ledc0_default {
+		group1 {
+			pinmux = <LEDC_CH0_GPIO38>;
+			output-enable;
+		};
+	};
+};
+
+&ledc0 {
+	pinctrl-0 = <&ledc0_default>;
+	pinctrl-names = "default";
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	channel0@0 {
+		reg = <0x0>;
+		timer = <0>;
+	};
+};
